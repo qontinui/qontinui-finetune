@@ -2,6 +2,9 @@
 
 Fine-tuning existing AI models for GUI element recognition and classification.
 
+> **Where this fits.** Qontinui is a **software factory**: AI agents develop software autonomously and in parallel against a **digital twin of the software-development process**, built on a mathematical model of that process (observation space, transitions, effects, verification credibility — formalised in [`qontinui-research`](https://github.com/qontinui/qontinui-research)) and governed by served policy, gates and evidence. It *started* as model-based GUI automation ([Spinak 2025, *Model-Based GUI Automation*, SoSyM](https://link.springer.com/article/10.1007/s10270-025-01319-9)); that is its origin, not its focus, and [`qontinui`](https://github.com/qontinui/qontinui) is the only repo that still does GUI automation. `qontinui-finetune` comes from that GUI-automation origin: it fine-tunes pre-trained vision models for GUI element detection, with exports meant for `qontinui-runner` and the `qontinui` core library. It is a satellite ML tooling repo, not part of the factory's core; recent activity is dependency maintenance only, so treat it as experimental.
+
+
 ## Overview
 
 This repository focuses on adapting pre-trained computer vision models for GUI element detection and classification. The approach leverages transfer learning to build upon existing models rather than training from scratch.
