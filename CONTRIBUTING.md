@@ -35,7 +35,7 @@ This repository follows these conventions:
 - No backwards-compatibility shims unless explicitly requested.
 - Lint with `ruff check` (rules in `pyproject.toml` `[tool.ruff]`), type-check with `mypy qontinui_finetune prm` (settings in `[tool.mypy]`, not strict; no file list is configured, so name the paths), and test with `pytest`. All three are Poetry dev dependencies, so run them through `poetry run`. `poetry install` needs checkouts of `qontinui`, `qontinui-train` and `qontinui-schemas` beside this one, because `pyproject.toml` declares them as path dependencies. `tests/prm/test_infer.py` is skipped when `torch` is not importable.
 - No formatter is enforced: no hook or workflow runs `ruff format`, and it would rewrite some existing files, so do not reformat code you are not otherwise changing.
-- This repository has no CI workflow, so nothing checks a pull request automatically: run those three checks yourself before opening one. `pre-commit run --all-files` runs `ruff check --fix` and generic file checks (YAML, JSON, TOML, merge markers, large files, debug statements), but not mypy or the tests.
+- This repository has no CI workflow, so no lint, type-check or test runs on a pull request automatically: run those three checks yourself before opening one. `pre-commit run --all-files` runs `ruff check --fix` and generic file checks (YAML, JSON, TOML, merge markers, large files, debug statements), but not mypy or the tests.
 
 ## Submitting a change
 
