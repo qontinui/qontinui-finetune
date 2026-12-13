@@ -28,19 +28,20 @@ Trivial changes (typo fixes, single-line documentation tweaks) do not require a 
 
 ## Code style
 
-This repository follows the conventions documented in `CLAUDE.md` (project root). Highlights:
+This repository follows these conventions:
 
 - Edit existing files in preference to creating new ones; keep changes scoped to the task.
 - No comments unless the *why* is non-obvious. Don't narrate what well-named code already says.
 - No backwards-compatibility shims unless explicitly requested.
-- For Python: Black + ruff. For TypeScript/JavaScript: project's Prettier + ESLint config. For Rust: `cargo fmt` + `cargo clippy`.
-- Run the test suite before opening a PR. CI will reject unformatted or lint-failing code.
+- Lint with `ruff check` (rules in `pyproject.toml` `[tool.ruff]`), type-check with `mypy qontinui_finetune prm` (settings in `[tool.mypy]`, not strict; no file list is configured, so name the paths), and test with `pytest`. All three are Poetry dev dependencies, so run them through `poetry run`. `poetry install` needs checkouts of `qontinui`, `qontinui-train` and `qontinui-schemas` beside this one, because `pyproject.toml` declares them as path dependencies. `tests/prm/test_infer.py` is skipped when `torch` is not importable.
+- No formatter is enforced: no hook or workflow runs `ruff format`, and it would rewrite some existing files, so do not reformat code you are not otherwise changing.
+- This repository has no CI workflow, so nothing checks a pull request automatically: run those three checks yourself before opening one. `pre-commit run --all-files` runs `ruff check --fix` and generic file checks (YAML, JSON, TOML, merge markers, large files, debug statements), but not mypy or the tests.
 
 ## Submitting a change
 
 1. Fork the repository and create a feature branch.
 2. Make your change. Add tests where appropriate.
-3. Run the local checks (lint, format, tests) — the per-repo `README` documents the exact commands.
+3. Run the local checks (lint, type-check, tests) — the Code style section above names the commands.
 4. Open a pull request against `main`. Describe the *why* in the PR body, not the *what* — the diff already shows the *what*.
 5. Sign the CLA as [`CLA.md`](CLA.md) §7 describes, if you have not signed it already.
 6. A maintainer will review. Expect feedback; we keep the bar high because every change becomes part of the shipped product.
