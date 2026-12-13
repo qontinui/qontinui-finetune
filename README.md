@@ -289,16 +289,16 @@ qontinui-finetune/
 ### Installation
 
 ```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# For development
-pip install -e ".[dev]"
+# Install the package and the dev group (pytest, ruff, mypy, pre-commit)
+# into a Poetry-managed virtual environment. The path dependencies expect
+# sibling checkouts of qontinui, qontinui-train and qontinui-schemas.
+poetry install
 ```
+
+`requirements.txt` stays for now: some scripts import packages it lists that
+`pyproject.toml` does not declare yet (onnx, onnxruntime, seaborn). Install
+them into the same environment with `poetry run pip install -r requirements.txt`
+when you need those scripts.
 
 ### Quick Start
 
