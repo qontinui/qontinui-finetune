@@ -335,7 +335,7 @@ def build_training_args(args: argparse.Namespace, output_dir: Path) -> Any:
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.03,
+        warmup_steps=0.03,  # below 1: a share of all training steps
         bf16=True,
         gradient_checkpointing=True,
         logging_steps=10,

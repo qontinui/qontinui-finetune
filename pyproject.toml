@@ -9,11 +9,11 @@ packages = [{include = "qontinui_finetune", from = "."}]
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14.1 || >3.14.1,<3.15"
 torch = "^2.2"
-torchvision = "^0.26"
+torchvision = "^0.29"
 transformers = "^5.0"
 peft = "^0.18"
-datasets = ">=3.0,<5.0"
-bitsandbytes = ">=0.46.1,<0.50"
+datasets = ">=5.1,<6"  # the first line that supports huggingface-hub 2, which transformers 5.25+ (core) brings in
+bitsandbytes = ">=0.50.2"  # the first release line with a CUDA 13.2 library
 qwen-vl-utils = "^0.0.8"
 accelerate = "^1.0"
 # trl >=0.15 required for GRPOTrainer (scripts/finetune_grounding_rl.py);
@@ -30,6 +30,21 @@ pytest = "^8.3"
 ruff = "^0.14"
 mypy = "^1.14"
 pre-commit = "^4.4"
+
+# Security floors for TRANSITIVE dependencies. Poetry does not pass a path dependency's
+# groups on to its consumers, so qontinui core's floors do not reach this lock, and
+# `poetry lock` keeps a locked version while it still fits. Optional: nothing here is
+# installed by default, but every group is resolved into poetry.lock.
+[tool.poetry.group.security-floors]
+optional = true
+
+[tool.poetry.group.security-floors.dependencies]
+# huggingface-hub 2.x pulls both in: GHSA-8xx6-hgc6-gc2m, GHSA-7mj9-2mp8-4m2p,
+# GHSA-h4x7-gw46-3wm6 and GHSA-pf96-p4fj-6566, all fixed by 2.12.0. Kept at core's floor.
+httpcore2 = ">=2.18.1"
+httpx2 = ">=2.18.1"
+# GHSA-h35f-9h28-mq5c (fixed in 83.0.0), GHSA-xmj3-9gf7-h52w (fixed in 84.1.0).
+setuptools = ">=84.1.0"
 
 [tool.mypy]
 python_version = "3.12"
