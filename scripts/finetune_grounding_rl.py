@@ -475,6 +475,11 @@ def build_grpo_config(args: argparse.Namespace, output_dir: Path) -> Any:
         seed=args.seed,
         num_generations=args.num_rollouts,
         beta=args.grpo_beta,
+        # Keep trl 0.18's behaviour, which this script was written against. trl 1.20
+        # defaults to "dapo", 512 and True (0.18 had no KL bias correction).
+        loss_type="bnpo",
+        max_completion_length=256,
+        use_bias_correction_kl=False,
         bf16=True,
     )
 
@@ -551,7 +556,8 @@ def run_training(args: argparse.Namespace) -> None:
     # of the SFT merge.
     adapter_dir = output_dir / "rl_adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(adapter_dir))
+    # With beta != 0, trl adds a frozen "ref" copy of the adapter; leave it out.
+    model.save_pretrained(str(adapter_dir), selected_adapters=["default"])
     logger.info("RL adapter saved to %s", adapter_dir)
 
 

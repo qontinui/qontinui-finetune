@@ -1,8 +1,7 @@
 """The RL script must build its config and rewards with the locked trl.
 
-The script only touches trl after the CLI is parsed and the model has loaded, so an
-import that fails or a renamed ``GRPOConfig`` parameter would otherwise surface
-minutes into a training run.
+The script builds ``GRPOConfig`` only after the model has loaded, so a renamed
+parameter would otherwise surface minutes into a training run.
 """
 
 from __future__ import annotations
@@ -49,6 +48,13 @@ def test_build_grpo_config_from_cli_defaults(
     assert config.beta == args.grpo_beta
     assert config.per_device_train_batch_size == args.batch_size
     assert config.gradient_accumulation_steps == args.grad_accum
+    assert config.learning_rate == args.lr
+    assert config.num_train_epochs == args.epochs
+    assert config.seed == args.seed
+    # Pinned to trl 0.18's behaviour.
+    assert config.loss_type == "bnpo"
+    assert config.max_completion_length == 256
+    assert config.use_bias_correction_kl is False
 
 
 def test_reward_fn_accepts_the_keywords_trl_passes() -> None:
