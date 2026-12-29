@@ -16,9 +16,9 @@ datasets = ">=5.1,<6"  # the first line that supports huggingface-hub 2, which t
 bitsandbytes = ">=0.50.2"  # the first release line with a CUDA 13.2 library
 qwen-vl-utils = "^0.0.8"
 accelerate = "^1.0"
-# trl >=0.15 required for GRPOTrainer (scripts/finetune_grounding_rl.py);
-# we pin ^0.18 to track the stable API surface used by the RL polish stage.
-trl = "^0.18"
+# GRPOTrainer (scripts/finetune_grounding_rl.py) needs trl 1.x here: 0.18 cannot import
+# it beside transformers 5 unless vllm is installed.
+trl = "^1.9"
 # [ml]: core moved its ML stack (torch, easyocr, ultralytics, ...) into an optional extra
 # that a path dependency does not inherit; request it so the lock keeps what core used to carry.
 qontinui = {path = "../qontinui", develop = true, extras = ["ml"]}
@@ -26,7 +26,7 @@ qontinui-train = {path = "../qontinui-train", develop = true}
 qontinui-schemas = {path = "../qontinui-schemas", develop = true}
 
 [tool.poetry.group.dev.dependencies]
-pytest = "^8.3"
+pytest = "^9.0.3"  # GHSA-6w46-j5rx-g56g, fixed in 9.0.3
 ruff = "^0.14"
 mypy = "^1.14"
 pre-commit = "^4.4"
@@ -39,12 +39,25 @@ pre-commit = "^4.4"
 optional = true
 
 [tool.poetry.group.security-floors.dependencies]
+# The unmarked floors are copied from qontinui core's group of the same name.
+anyio = ">=4.14.2"
+certifi = ">=2026.10.18"
+filelock = ">=4.3.0"
+fsspec = ">=2026.6.0"
+h2 = ">=4.4.1"
 # huggingface-hub 2.x pulls both in: GHSA-8xx6-hgc6-gc2m, GHSA-7mj9-2mp8-4m2p,
 # GHSA-h4x7-gw46-3wm6 and GHSA-pf96-p4fj-6566, all fixed by 2.12.0. Kept at core's floor.
 httpcore2 = ">=2.18.1"
 httpx2 = ">=2.18.1"
 # GHSA-h35f-9h28-mq5c (fixed in 83.0.0), GHSA-xmj3-9gf7-h52w (fixed in 84.1.0).
 setuptools = ">=84.1.0"
+multidict = ">=6.9.1"
+urllib3 = ">=2.8.0"
+virtualenv = ">=21.14.9"  # filelock 4 needs virtualenv newer than 21.3.3 (that one caps filelock <4)
+# Beyond core's: these three match qontinui-train's floors.
+idna = ">=3.15"  # CVE-2026-45409
+pygments = ">=2.20.0"  # CVE-2026-4539
+werkzeug = ">=3.1.9"  # CVE-2026-102598; via tensorboard
 
 [tool.mypy]
 python_version = "3.12"

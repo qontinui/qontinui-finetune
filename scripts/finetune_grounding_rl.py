@@ -78,16 +78,15 @@ logging.basicConfig(
 def _import_grpo() -> tuple[Any, Any]:
     """Import ``GRPOTrainer`` + ``GRPOConfig``, or raise a helpful error.
 
-    ``GRPOTrainer`` landed in trl 0.15. We pin ``trl>=0.18`` in
-    ``pyproject.toml`` (see the top-level ``[tool.poetry.dependencies]``
-    block) to guarantee a stable API surface.
+    ``pyproject.toml`` pins ``trl>=1.9``: trl 0.18 cannot import
+    ``GRPOTrainer`` beside transformers 5 unless vllm is installed.
     """
     try:
         import trl
     except ImportError as exc:
         raise RuntimeError(
             "trl is not installed. Install with `poetry install` in "
-            "qontinui-finetune/ (pyproject.toml pins trl>=0.18)."
+            "qontinui-finetune/ (pyproject.toml pins trl>=1.9)."
         ) from exc
 
     GRPOTrainer = getattr(trl, "GRPOTrainer", None)
@@ -96,8 +95,7 @@ def _import_grpo() -> tuple[Any, Any]:
         trl_version = getattr(trl, "__version__", "?")
         raise RuntimeError(
             f"Installed trl {trl_version} is missing GRPOTrainer/GRPOConfig. "
-            "GRPOTrainer was added in trl 0.15; upgrade with "
-            "`pip install -U 'trl>=0.18'`."
+            "Upgrade with `pip install -U 'trl>=1.9'`."
         )
     return GRPOTrainer, GRPOConfig
 
@@ -460,10 +458,31 @@ def _load_samples(jsonl_path: Path) -> list[dict[str, Any]]:
     return samples
 
 
+def build_grpo_config(args: argparse.Namespace, output_dir: Path) -> Any:
+    """Build the ``GRPOConfig`` used by the RL polish stage."""
+    _, GRPOConfig = _import_grpo()
+    return GRPOConfig(
+        output_dir=str(output_dir),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        logging_steps=10,
+        save_strategy="epoch",
+        save_total_limit=2,
+        report_to="none",
+        remove_unused_columns=False,
+        seed=args.seed,
+        num_generations=args.num_rollouts,
+        beta=args.grpo_beta,
+        bf16=True,
+    )
+
+
 def run_training(args: argparse.Namespace) -> None:
     import torch
 
-    GRPOTrainer, GRPOConfig = _import_grpo()
+    GRPOTrainer, _ = _import_grpo()
 
     torch.manual_seed(args.seed)
 
@@ -503,22 +522,7 @@ def run_training(args: argparse.Namespace) -> None:
     )
 
     # ── GRPO config ──────────────────────────────────────────────────────
-    grpo_config = GRPOConfig(
-        output_dir=str(output_dir / "checkpoints"),
-        num_train_epochs=args.epochs,
-        per_device_train_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
-        learning_rate=args.lr,
-        logging_steps=10,
-        save_strategy="epoch",
-        save_total_limit=2,
-        report_to="none",
-        remove_unused_columns=False,
-        seed=args.seed,
-        num_generations=args.num_rollouts,
-        beta=args.grpo_beta,
-        bf16=True,
-    )
+    grpo_config = build_grpo_config(args, output_dir / "checkpoints")
 
     # trl's GRPOTrainer wants a HuggingFace Dataset. Build a minimal one from
     # the indexed prompts.
