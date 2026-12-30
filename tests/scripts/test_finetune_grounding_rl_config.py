@@ -28,17 +28,7 @@ def test_import_grpo() -> None:
 def test_build_grpo_config_from_cli_defaults(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _, config_cls = _import_grpo()
-
-    # bf16 needs a GPU. Only that flag is turned off; trl's own checks still run.
-    real_init = config_cls.__init__
-
-    def init_without_bf16(self: Any, *args: Any, **kwargs: Any) -> None:
-        assert kwargs["bf16"] is True
-        kwargs["bf16"] = False
-        real_init(self, *args, **kwargs)
-
-    monkeypatch.setattr(config_cls, "__init__", init_without_bf16)
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
     args = parse_args(["--train-data", "train.jsonl"])
 
     config = build_grpo_config(args, tmp_path)
@@ -51,29 +41,46 @@ def test_build_grpo_config_from_cli_defaults(
     assert config.learning_rate == args.lr
     assert config.num_train_epochs == args.epochs
     assert config.seed == args.seed
+    assert config.max_steps == -1
+    assert config.bf16 is True
+    assert config.use_cpu is True
     # Pinned to trl 0.18's behaviour.
     assert config.loss_type == "bnpo"
     assert config.max_completion_length == 256
     assert config.use_bias_correction_kl is False
 
 
+def test_build_grpo_config_uses_the_gpu_when_there_is_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, config_cls = _import_grpo()
+    passed: dict[str, Any] = {}
+    # Building the real config for a GPU needs one, so only read the arguments.
+    monkeypatch.setattr(config_cls, "__init__", lambda _, **kw: passed.update(kw))
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+
+    build_grpo_config(parse_args(["--train-data", "train.jsonl"]), tmp_path)
+
+    assert passed["use_cpu"] is False
+    assert passed["bf16"] is True
+
+
 def test_reward_fn_accepts_the_keywords_trl_passes() -> None:
-    sample = {
-        "messages": [
-            {"role": "user", "content": [{"type": "text", "text": "click OK"}]},
-            {"role": "assistant", "content": "<point>0.5 0.5</point>"},
-        ]
-    }
     reward_fn = make_reward_fn(
-        sample_index={"click OK": sample},
         prm_inferencer=None,
         tolerance=0.05,
         step_reward_weight=0.0,
     )
 
     rewards = reward_fn(
-        prompts=["click OK", "click OK"],
-        completions=["<point>0.5 0.5</point>", "<point>0.9 0.9</point>"],
+        prompts=[[{"role": "user", "content": "click OK"}]] * 2,
+        completions=[
+            [{"role": "assistant", "content": "<point>0.5 0.5</point>"}],
+            [{"role": "assistant", "content": "<point>0.9 0.9</point>"}],
+        ],
+        gt_point=[[0.5, 0.5]] * 2,
+        instruction=["click OK"] * 2,
+        image=[None] * 2,
         completion_ids=[[1], [2]],
         trainer_state=None,
         log_extra=lambda *_: None,

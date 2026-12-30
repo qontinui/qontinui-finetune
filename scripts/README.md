@@ -2,6 +2,11 @@
 
 This directory contains production-ready training scripts for fine-tuning object detection models for GUI element detection.
 
+Run `poetry install` in the repository root first. The grounding scripts
+(`finetune_grounding_lora.py`, `finetune_grounding_rl.py`) import the
+`qontinui_finetune` package, so an environment built with `--no-root` cannot
+start them.
+
 ## Scripts Overview
 
 ### 1. prepare_dataset.py

@@ -79,6 +79,8 @@ def test_parse_args_accepts_all_rl_flags() -> None:
             "1",
             "--grad-accum",
             "4",
+            "--max-steps",
+            "3",
             "--lora-r",
             "8",
             "--lora-alpha",
@@ -96,6 +98,7 @@ def test_parse_args_accepts_all_rl_flags() -> None:
     assert args.epochs == 2
     assert args.lr == pytest.approx(5e-6)
     assert args.grad_accum == 4
+    assert args.max_steps == 3
     assert args.lora_r == 8
     assert args.lora_alpha == 16
     assert args.seed == 7
@@ -144,26 +147,16 @@ def test_parse_action_steps_empty() -> None:
 
 def test_reward_fn_handles_missing_prm_gracefully() -> None:
     rl = _load_rl_module()
-    sample = {
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": "file:///no/such/img.png"},
-                    {"type": "text", "text": "find the button"},
-                ],
-            },
-            {"role": "assistant", "content": "<point>0.5 0.5</point>"},
-        ]
-    }
     fn = rl.make_reward_fn(
-        sample_index={"find the button": sample},
         prm_inferencer=None,
         tolerance=0.05,
         step_reward_weight=0.5,
     )
     rewards = fn(
-        prompts=["find the button"],
-        completions=["<point>0.50 0.50</point>"],
+        prompts=[[{"role": "user", "content": "find the button"}]],
+        completions=[[{"role": "assistant", "content": "<point>0.50 0.50</point>"}]],
+        gt_point=[[0.5, 0.5]],
+        instruction=["find the button"],
+        image=[None],
     )
     assert rewards == [1.0]

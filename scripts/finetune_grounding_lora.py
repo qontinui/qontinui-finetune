@@ -29,6 +29,8 @@ from typing import Any
 import torch
 from torch.utils.data import Dataset
 
+from qontinui_finetune.image_uri import image_path_from_uri
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -46,13 +48,7 @@ def _extract_image_path(content: list[dict[str, Any]]) -> str | None:
     """Return the local file path from the image part of a user message."""
     for part in content:
         if part.get("type") == "image":
-            raw: str = part.get("image", "")
-            # Strip file:// prefix if present
-            if raw.startswith("file:///"):
-                return raw[8:]
-            if raw.startswith("file://"):
-                return raw[7:]
-            return raw
+            return image_path_from_uri(part.get("image", ""))
     return None
 
 

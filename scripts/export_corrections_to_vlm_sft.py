@@ -280,11 +280,8 @@ def _entry_to_vlm_sample(
 
     nx, ny = _to_normalized_thousand(center_px, image_w, image_h)
 
-    # The trainer's GroundingDataset strips "file:///" prefixes. We emit
-    # an absolute POSIX path with the "file:///" scheme so the trainer's
-    # _extract_image_path() strips to an absolute path on every platform.
-    abs_posix = image_path.resolve().as_posix()
-    uri = f"file:///{abs_posix.lstrip('/')}"
+    # The trainers decode this with qontinui_finetune.image_uri.
+    uri = image_path.resolve().as_uri()
 
     user_text = _GROUND_PROMPT_TEMPLATE.format(prompt=prompt)
 
@@ -485,12 +482,9 @@ def _write_jsonl(path: Path, samples: list[dict[str, Any]]) -> None:
 def _rewrite_sample_image_uri(sample: dict[str, Any], new_path: Path) -> None:
     """Rewrite the sample's image URI to point at *new_path*.
 
-    Matches the URI scheme that ``_entry_to_vlm_sample`` emits so the
-    trainer's ``_extract_image_path`` strips ``file:///`` cleanly on
-    every OS.
+    Emits the same kind of URI as ``_entry_to_vlm_sample``.
     """
-    abs_posix = new_path.resolve().as_posix()
-    uri = f"file:///{abs_posix.lstrip('/')}"
+    uri = new_path.resolve().as_uri()
     messages = sample.get("messages", [])
     for msg in messages:
         content = msg.get("content")

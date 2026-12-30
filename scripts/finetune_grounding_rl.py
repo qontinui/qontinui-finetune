@@ -62,6 +62,8 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from qontinui_finetune.image_uri import image_path_from_uri
+
 logger = logging.getLogger(__name__)
 
 logging.basicConfig(
@@ -152,12 +154,7 @@ def _image_path_from_sample(sample: dict[str, Any]) -> str | None:
             if isinstance(content, list):
                 for part in content:
                     if part.get("type") == "image":
-                        raw = str(part.get("image", ""))
-                        if raw.startswith("file:///"):
-                            return raw[len("file:///") :]
-                        if raw.startswith("file://"):
-                            return raw[len("file://") :]
-                        return raw
+                        return image_path_from_uri(str(part.get("image", "")))
     return None
 
 
@@ -217,21 +214,24 @@ def parse_action_steps(completion: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _completion_text(completion: list[dict[str, Any]]) -> str:
+    """Return the text of a completion, which trl passes as a message list."""
+    return str(completion[0].get("content") or "")
+
+
 def make_reward_fn(
-    sample_index: dict[str, dict[str, Any]],
     prm_inferencer: Any | None,
     tolerance: float,
     step_reward_weight: float,
 ) -> Any:
     """Build the reward function consumed by ``GRPOTrainer``.
 
+    trl passes every dataset column to the reward function as a keyword list
+    with one entry per completion, so each completion is scored against the
+    ground truth and screenshot of its own row (see :func:`build_dataset`).
+
     Parameters
     ----------
-    sample_index:
-        Map from ``prompt_text → sample_dict``. Used to recover GT point +
-        image path at reward time. GRPOTrainer only passes prompts/completions
-        to the reward callback, so we precompute this index from the training
-        JSONL.
     prm_inferencer:
         Optional :class:`prm.infer.PRMInferencer`. When ``None``, step reward
         is skipped and a warning is logged once.
@@ -244,46 +244,43 @@ def make_reward_fn(
     Returns
     -------
     callable
-        ``reward_fn(prompts, completions, **kwargs) -> list[float]`` as
-        expected by ``GRPOTrainer``.
+        ``reward_fn(completions, gt_point, instruction, image, **kwargs) ->
+        list[float]`` as expected by ``GRPOTrainer``.
     """
-    from PIL import Image
-
     warned_no_prm = {"flag": False}
     warned_fallback_single_step = {"flag": False}
 
-    def reward_fn(prompts: list[str], completions: list[str], **_: Any) -> list[float]:
-        rewards: list[float] = []
-        # Collect PRM-scoring batch across all completions for a single call.
-        prm_batch_images: list[Any] = []
-        prm_batch_instr: list[str] = []
-        prm_batch_steps: list[str] = []
+    def reward_fn(
+        completions: list[list[dict[str, Any]]],
+        gt_point: list[list[float]],
+        instruction: list[str],
+        image: list[Any],
+        **_: Any,
+    ) -> list[float]:
+        texts = [_completion_text(c) for c in completions]
+        outcome = [
+            outcome_reward(text, (gt[0], gt[1]), tolerance)
+            for text, gt in zip(texts, gt_point, strict=True)
+        ]
+
+        if prm_inferencer is None:
+            if not warned_no_prm["flag"]:
+                logger.warning(
+                    "PRM not loaded — using outcome-only reward. Pass "
+                    "--prm-checkpoint to enable the GiGPO step-level term."
+                )
+                warned_no_prm["flag"] = True
+            return outcome
+
+        # Collect the PRM inputs of all completions for one batched call.
+        prm_images: list[Any] = []
+        prm_instructions: list[str] = []
+        prm_steps: list[str] = []
         prm_owner: list[int] = []  # maps each PRM input back to completion idx
-
-        outcome_only: list[float] = []
-
-        for idx, (prompt, completion) in enumerate(
-            zip(prompts, completions, strict=True)
+        for idx, (text, instr, img) in enumerate(
+            zip(texts, instruction, image, strict=True)
         ):
-            sample = sample_index.get(prompt)
-            if sample is None:
-                outcome_only.append(0.0)
-                continue
-
-            gt = _gt_point_from_sample(sample)
-            out_r = outcome_reward(completion, gt, tolerance)
-            outcome_only.append(out_r)
-
-            if prm_inferencer is None:
-                if not warned_no_prm["flag"]:
-                    logger.warning(
-                        "PRM not loaded — using outcome-only reward. Pass "
-                        "--prm-checkpoint to enable the GiGPO step-level term."
-                    )
-                    warned_no_prm["flag"] = True
-                continue
-
-            steps = parse_action_steps(completion)
+            steps = parse_action_steps(text)
             if len(steps) <= 1 and not warned_fallback_single_step["flag"]:
                 logger.warning(
                     "Completion is single-step — GiGPO step reward reduces "
@@ -291,37 +288,27 @@ def make_reward_fn(
                     "single-<point> output format."
                 )
                 warned_fallback_single_step["flag"] = True
-
-            img_path = _image_path_from_sample(sample)
-            if not img_path:
-                continue
-            try:
-                img = Image.open(img_path).convert("RGB")
-            except OSError:
-                logger.debug("Cannot open image %s for PRM scoring", img_path)
-                continue
-
             for step in steps:
-                prm_batch_images.append(img)
-                prm_batch_instr.append(prompt)
-                prm_batch_steps.append(step)
+                prm_images.append(img)
+                prm_instructions.append(instr)
+                prm_steps.append(step)
                 prm_owner.append(idx)
 
-        # Score all PRM inputs in one batched call, then aggregate per completion.
-        if prm_inferencer is not None and prm_batch_images:
-            step_scores = prm_inferencer.score_batch(
-                prm_batch_images, prm_batch_instr, prm_batch_steps
-            )
-            agg: dict[int, list[float]] = {}
-            for owner_idx, score in zip(prm_owner, step_scores, strict=True):
-                agg.setdefault(owner_idx, []).append(float(score))
-            for idx, out_r in enumerate(outcome_only):
-                step_avg = sum(agg[idx]) / len(agg[idx]) if idx in agg else 0.0
-                rewards.append(out_r + step_reward_weight * step_avg)
-        else:
-            rewards = outcome_only
+        if not prm_steps:
+            return outcome
 
-        return rewards
+        scores: dict[int, list[float]] = {}
+        step_scores = prm_inferencer.score_batch(
+            prm_images, prm_instructions, prm_steps
+        )
+        for owner_idx, score in zip(prm_owner, step_scores, strict=True):
+            scores.setdefault(owner_idx, []).append(float(score))
+        return [
+            out_r
+            + step_reward_weight
+            * (sum(scores[idx]) / len(scores[idx]) if idx in scores else 0.0)
+            for idx, out_r in enumerate(outcome)
+        ]
 
     return reward_fn
 
@@ -444,23 +431,84 @@ def load_prm(checkpoint: str | None) -> Any | None:
 # ---------------------------------------------------------------------------
 
 
-def _load_samples(jsonl_path: Path) -> list[dict[str, Any]]:
+def _load_samples(jsonl_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Return the samples in ``jsonl_path`` and the number of malformed lines."""
     samples: list[dict[str, Any]] = []
+    malformed = 0
     with open(jsonl_path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
             try:
-                samples.append(json.loads(line))
+                sample = json.loads(line)
             except json.JSONDecodeError:
+                malformed += 1
                 continue
-    return samples
+            if isinstance(sample, dict):
+                samples.append(sample)
+            else:
+                malformed += 1
+    return samples, malformed
+
+
+def build_dataset(samples: list[dict[str, Any]], malformed: int = 0) -> Any:
+    """Build the trl dataset: one row per usable sample.
+
+    ``prompt`` holds the instruction as plain string content. trl puts the
+    ``image`` column in front of it, which is the turn the SFT stage trains on.
+    Copying the SFT record's own image part instead makes trl raise, because
+    that part already carries a path. ``gt_point`` and ``instruction`` are read
+    by the reward function.
+    """
+    from datasets import Dataset, Image
+
+    rows: list[dict[str, Any]] = []
+    skipped = {
+        "malformed JSON": malformed,
+        "no instruction": 0,
+        "missing image": 0,
+        "no ground truth": 0,
+    }
+    for sample in samples:
+        instruction = _prompt_text_from_sample(sample)
+        image_path = _image_path_from_sample(sample)
+        gt_point = _gt_point_from_sample(sample)
+        if not instruction:
+            skipped["no instruction"] += 1
+        elif not image_path or not Path(image_path).is_file():
+            skipped["missing image"] += 1
+        elif gt_point is None:
+            skipped["no ground truth"] += 1
+        else:
+            rows.append(
+                {
+                    "prompt": [{"role": "user", "content": instruction}],
+                    "image": image_path,
+                    "gt_point": list(gt_point),
+                    "instruction": instruction,
+                }
+            )
+
+    summary = ", ".join(f"{reason}: {n}" for reason, n in skipped.items())
+    logger.info("Built %d training rows (skipped: %s)", len(rows), summary)
+    if not rows:
+        raise RuntimeError(f"No usable training samples (skipped: {summary})")
+    # Decoded lazily, row by row.
+    return Dataset.from_list(rows).cast_column("image", Image(mode="RGB"))
 
 
 def build_grpo_config(args: argparse.Namespace, output_dir: Path) -> Any:
     """Build the ``GRPOConfig`` used by the RL polish stage."""
+    import torch
+
     _, GRPOConfig = _import_grpo()
+    use_cpu = not torch.cuda.is_available()
+    if use_cpu:
+        logger.warning(
+            "No CUDA device available: training on the CPU. That is only "
+            "practical for a smoke test with a tiny model."
+        )
     return GRPOConfig(
         output_dir=str(output_dir),
         num_train_epochs=args.epochs,
@@ -481,6 +529,9 @@ def build_grpo_config(args: argparse.Namespace, output_dir: Path) -> Any:
         max_completion_length=256,
         use_bias_correction_kl=False,
         bf16=True,
+        # transformers refuses bf16 without a GPU unless the CPU is asked for.
+        use_cpu=use_cpu,
+        max_steps=args.max_steps,
     )
 
 
@@ -494,23 +545,9 @@ def run_training(args: argparse.Namespace) -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Load prompts ─────────────────────────────────────────────────────
+    # ── Load samples ─────────────────────────────────────────────────────
     logger.info("Loading RL training samples from %s", args.train_data)
-    samples = _load_samples(Path(args.train_data))
-    if not samples:
-        raise RuntimeError(f"No samples loaded from {args.train_data}")
-
-    # Build prompt → sample index so the reward fn can recover GT + image.
-    prompt_to_sample: dict[str, dict[str, Any]] = {}
-    prompts: list[str] = []
-    for s in samples:
-        p = _prompt_text_from_sample(s)
-        if not p:
-            continue
-        prompt_to_sample[p] = s
-        prompts.append(p)
-
-    logger.info("Indexed %d prompts", len(prompts))
+    train_dataset = build_dataset(*_load_samples(Path(args.train_data)))
 
     # ── Model ────────────────────────────────────────────────────────────
     model, processor = load_policy_model(args)
@@ -520,7 +557,6 @@ def run_training(args: argparse.Namespace) -> None:
 
     # ── Reward ───────────────────────────────────────────────────────────
     reward_fn = make_reward_fn(
-        sample_index=prompt_to_sample,
         prm_inferencer=prm,
         tolerance=args.tolerance,
         step_reward_weight=args.step_reward_weight,
@@ -529,17 +565,11 @@ def run_training(args: argparse.Namespace) -> None:
     # ── GRPO config ──────────────────────────────────────────────────────
     grpo_config = build_grpo_config(args, output_dir / "checkpoints")
 
-    # trl's GRPOTrainer wants a HuggingFace Dataset. Build a minimal one from
-    # the indexed prompts.
-    from datasets import Dataset
-
-    hf_ds = Dataset.from_dict({"prompt": prompts})
-
     trainer = GRPOTrainer(
         model=model,
         args=grpo_config,
         reward_funcs=[reward_fn],
-        train_dataset=hf_ds,
+        train_dataset=train_dataset,
         processing_class=processor,
     )
 
@@ -648,6 +678,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # Training knobs
     parser.add_argument("--epochs", type=int, default=1, help="RL epochs.")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=-1,
+        help="Stop after this many optimizer steps; overrides --epochs. -1 = off.",
+    )
     parser.add_argument("--lr", type=float, default=1e-5, help="Learning rate.")
     parser.add_argument(
         "--batch-size", type=int, default=1, help="Per-device batch size."
