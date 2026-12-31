@@ -214,8 +214,7 @@ def parse_action_steps(completion: str) -> list[str]:
         # No parseable structure — treat the whole completion as one "step"
         # so the PRM still scores it.
         return [completion or ""] if completion else []
-    # Preserve the raw <point>…</point> strings as the step tokens so PRM
-    # scoring sees the actual emitted syntax.
+    # Keep the numbers as emitted; ``_prm_step`` converts them for the PRM.
     return [f"<point>{x} {y}</point>" for x, y in points]
 
 

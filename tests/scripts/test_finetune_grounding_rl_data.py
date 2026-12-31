@@ -6,12 +6,15 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
 from qontinui_train.vlm_sample import image_path_from_uri
 
+from scripts import finetune_grounding_rl as rl
 from scripts.finetune_grounding_lora import _extract_image_path
 from scripts.finetune_grounding_rl import (
     _load_samples,
@@ -166,6 +169,50 @@ def test_mixed_scales_are_rewarded_and_shown_to_the_prm_per_row(
         "<point>0.551 0.28</point>",
         "no point",
     ]
+
+
+def test_run_training_gives_the_trainer_a_scale_aware_reward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """10 units off on the 0-to-1000 scale is a hit; the PRM sees a 0-to-1 point."""
+    prm_steps: list[str] = []
+    rewards: list[float] = []
+
+    class StubPRM:
+        def score_batch(
+            self, _images: list[Any], _instructions: list[str], steps: list[str]
+        ) -> list[float]:
+            prm_steps.extend(steps)
+            return [0.0] * len(steps)
+
+    class StubTrainer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.reward = kwargs["reward_funcs"][0]
+            self.dataset = kwargs["train_dataset"]
+
+        def train(self) -> None:
+            names = [n for n in self.dataset.column_names if n != "prompt"]
+            rewards.extend(
+                self.reward(
+                    prompts=list(self.dataset["prompt"]),
+                    completions=_completions("<point>550 280</point>"),
+                    **{name: list(self.dataset[name]) for name in names},
+                )
+            )
+
+    monkeypatch.setattr(rl, "_import_grpo", lambda: (StubTrainer, SimpleNamespace))
+    monkeypatch.setattr(rl, "load_policy_model", lambda _args: (MagicMock(), None))
+    monkeypatch.setattr(rl, "load_prm", lambda _checkpoint: StubPRM())
+    uri = _png(tmp_path / "a.png", RED)
+    train = tmp_path / "train.jsonl"
+    sample = _sample(uri, THOUSAND_PROMPT, "<point>540 280</point>")
+    train.write_text(json.dumps(sample), encoding="utf-8")
+
+    argv = ["--train-data", str(train), "--output-dir", str(tmp_path / "out")]
+    rl.run_training(rl.parse_args(argv))
+
+    assert rewards == [1.0]
+    assert prm_steps == ["<point>0.55 0.28</point>"]
 
 
 def test_unusable_samples_are_counted_and_skipped(
