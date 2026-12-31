@@ -501,6 +501,8 @@ def test_export_drops_images_redacted_by_an_earlier_export(
     redacted_dir.mkdir(parents=True)
     _make_png(redacted_dir / "deadbeefcafebabe.png")  # this entry, never masked
     _make_png(redacted_dir / "no-longer-exported.png")
+    old_test_split = tmp_path / "out" / "vlm_test.jsonl"
+    old_test_split.write_text("{}\n", encoding="utf-8")
 
     def export() -> None:
         exporter.export_corrections(
@@ -523,6 +525,7 @@ def test_export_drops_images_redacted_by_an_earlier_export(
     monkeypatch.setattr(redact, "_select_backend", Backend)
     export()
 
+    assert not old_test_split.exists()
     (image,) = redacted_dir.iterdir()
     assert _region_is_blacked_out(image, (0, 0, 64, 48))
 

@@ -656,6 +656,9 @@ def export_corrections(
     write_test = r_test > 0 or any(reserved_test_by_domain.values())
     if write_test:
         _write_jsonl(output_dir / "vlm_test.jsonl", test)
+    else:
+        # One from an earlier export would name images that are gone.
+        (output_dir / "vlm_test.jsonl").unlink(missing_ok=True)
 
     total_samples = len(train) + len(val) + len(test)
     summary: dict[str, Any] = {
