@@ -17,6 +17,7 @@ argparse, and manifest tests still run.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -63,10 +64,8 @@ ocr_required = pytest.mark.skipif(
 def _pick_font(size: int):
     """Find a readable TrueType font across Windows / Linux / macOS.
 
-    OCR accuracy on bitmap fonts is miserable, so we prefer any TTF on
-    disk. Falls back to PIL's default bitmap font only if nothing else
-    resolves — in that case OCR-dependent tests will likely be skipped
-    by the backend probe anyway.
+    Falls back to PIL's built-in font at the same size, so the text is
+    large enough for OCR on a machine with none of these.
     """
     from PIL import ImageFont  # type: ignore[import-not-found]
 
@@ -78,6 +77,7 @@ def _pick_font(size: int):
         # Linux
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         # macOS
         "/Library/Fonts/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
@@ -88,7 +88,13 @@ def _pick_font(size: int):
                 return ImageFont.truetype(path, size=size)
             except OSError:
                 continue
-    return ImageFont.load_default()
+    return ImageFont.load_default(size)
+
+
+def _text_bbox(draw, xy, text, font) -> tuple[int, int, int, int]:
+    """Whole-pixel box around *text* drawn at *xy*."""
+    left, top, right, bottom = draw.textbbox(xy, text, font=font)
+    return int(left), int(top), math.ceil(right), math.ceil(bottom)
 
 
 @pytest.fixture
@@ -97,8 +103,8 @@ def synthetic_image(
 ) -> tuple[Path, tuple[int, int, int, int], tuple[int, int, int, int]]:
     """Render a 512x256 image with a short "Save" label and a long body.
 
-    Returns ``(image_path, save_bbox, body_bbox)`` where the bboxes are
-    approximate pixel regions so the test can sample the redacted output.
+    Returns ``(image_path, save_bbox, body_bbox)`` where the bboxes are the
+    pixel regions the text covers, so the test can sample the redacted output.
     """
     from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
@@ -112,18 +118,13 @@ def synthetic_image(
     # Short UI label in upper-left.
     save_xy = (20, 20)
     draw.text(save_xy, "Save", fill=(0, 0, 0), font=short_font)
-    # Approximate region occupied by "Save" at size 28.
-    save_bbox = (save_xy[0], save_xy[1], save_xy[0] + 80, save_xy[1] + 40)
+    save_bbox = _text_bbox(draw, save_xy, "Save", short_font)
 
     # Long body text lower down.
     body_xy = (20, 120)
-    draw.text(
-        body_xy,
-        "The quick brown fox jumps over the lazy dog",
-        fill=(0, 0, 0),
-        font=long_font,
-    )
-    body_bbox = (body_xy[0], body_xy[1], body_xy[0] + 470, body_xy[1] + 32)
+    body = "The quick brown fox jumps over the lazy dog"
+    draw.text(body_xy, body, fill=(0, 0, 0), font=long_font)
+    body_bbox = _text_bbox(draw, body_xy, body, long_font)
 
     image_path = tmp_path / "synthetic.png"
     img.save(image_path)
@@ -214,6 +215,30 @@ def test_preserve_ui_labels_false_masks_all(
     assert _region_is_blacked_out(
         out_path, body_bbox, threshold=0.3
     ), "Body text should be masked when preserve_ui_labels=False"
+
+
+# ---------------------------------------------------------------------------
+# Text the OCR is unsure of
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("confidence", "masked"), [(0.49, True), (0.5, False)])
+def test_label_is_kept_only_when_the_ocr_is_sure(
+    tmp_path: Path, confidence: float, masked: bool
+) -> None:
+    from PIL import Image  # type: ignore[import-not-found]
+
+    image_path = tmp_path / "shot.png"
+    Image.new("RGB", (100, 50), color=(255, 255, 255)).save(image_path)
+
+    class Backend:
+        def detect(
+            self, image_path: Path
+        ) -> list[tuple[str, int, int, int, int, float]]:
+            return [("Save", 10, 10, 40, 20, confidence)]
+
+    out_path = redact_image(image_path, RedactionPolicy(), backend=Backend())
+    assert _region_is_blacked_out(out_path, (10, 10, 50, 30)) is masked
 
 
 # ---------------------------------------------------------------------------

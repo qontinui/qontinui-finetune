@@ -53,23 +53,24 @@ class RedactionPolicy:
             :attr:`max_ui_label_chars` stay visible — on the theory that
             short labels are UI chrome (button text, menu items) rather
             than PII. When False, every detected text region is masked.
-        min_confidence: OCR confidence floor. Detections below this
-            threshold are ignored (neither preserved nor redacted);
-            preserving them would be unsafe (might be text we can't
-            read) and redacting random low-confidence artefacts wastes
-            pixels. We choose to ignore — anything under this bar is
-            treated as noise.
+        min_confidence: OCR confidence needed to keep a label visible. Text
+            read with less confidence is always masked: the OCR saw text
+            there but can't be trusted on what it says or how long it is.
         max_ui_label_chars: Length threshold for ``preserve_ui_labels``.
             Strings with ``len(text.strip()) < max_ui_label_chars`` are
             kept when ``preserve_ui_labels`` is True; longer strings are
             always masked.
         fill: RGB fill color for the mask rectangle. Default is black.
+        rules_version: Raised whenever the masking rules change, so that
+            :meth:`policy_hash` tells old exports from new ones. Version 1
+            left low-confidence text visible.
     """
 
     preserve_ui_labels: bool = True
     min_confidence: float = 0.5
     max_ui_label_chars: int = 30
     fill: tuple[int, int, int] = field(default=(0, 0, 0))
+    rules_version: int = field(default=2, init=False)
 
     def policy_hash(self) -> str:
         """Stable SHA-256 hex of the policy for audit trails.
@@ -274,10 +275,8 @@ def redact_image(
     redacted = 0
     preserved = 0
     for text, x, y, w, h, conf in detections:
-        if conf < policy.min_confidence:
-            continue
-        stripped = text.strip()
-        if policy.preserve_ui_labels and 0 < len(stripped) < policy.max_ui_label_chars:
+        is_label = 0 < len(text.strip()) < policy.max_ui_label_chars
+        if policy.preserve_ui_labels and is_label and conf >= policy.min_confidence:
             preserved += 1
             continue
         # Draw the opaque rectangle over the text region.

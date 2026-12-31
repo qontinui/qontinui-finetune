@@ -1,0 +1,5 @@
+# opencv-python and opencv-python-headless are both locked (ultralytics needs the first,
+# easyocr the second) and both install into cv2/. Installed at the same time they
+# overwrite each other's files and `import cv2` crashes, so install one at a time.
+[installer]
+parallel = false
