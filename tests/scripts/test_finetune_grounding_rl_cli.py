@@ -117,12 +117,27 @@ def test_require_sft_adapter_flag_is_accepted() -> None:
 
 def test_outcome_reward_in_tolerance() -> None:
     rl = _load_rl_module()
-    assert rl.outcome_reward("<point>0.50 0.50</point>", (0.50, 0.50), 0.05) == 1.0
-    assert rl.outcome_reward("<point>0.50 0.50</point>", (0.80, 0.80), 0.05) == 0.0
+    assert (
+        rl.outcome_reward("<point>0.50 0.50</point>", (0.50, 0.50), 0.05, scale=1.0)
+        == 1.0
+    )
+    assert (
+        rl.outcome_reward("<point>0.50 0.50</point>", (0.80, 0.80), 0.05, scale=1.0)
+        == 0.0
+    )
     # No GT → zero reward, no crash.
-    assert rl.outcome_reward("<point>0.50 0.50</point>", None, 0.05) == 0.0
+    assert rl.outcome_reward("<point>0.50 0.50</point>", None, 0.05, scale=1.0) == 0.0
     # Unparseable completion → zero reward.
-    assert rl.outcome_reward("garbage", (0.5, 0.5), 0.05) == 0.0
+    assert rl.outcome_reward("garbage", (0.5, 0.5), 0.05, scale=1.0) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("answer", "reward"), [("510 500", 1.0), ("550 500", 1.0), ("600 500", 0.0)]
+)
+def test_outcome_reward_on_the_thousand_scale(answer: str, reward: float) -> None:
+    rl = _load_rl_module()
+    completion = f"<point>{answer}</point>"
+    assert rl.outcome_reward(completion, (500, 500), 0.05, scale=1000.0) == reward
 
 
 def test_parse_action_steps_single_point() -> None:
@@ -156,6 +171,7 @@ def test_reward_fn_handles_missing_prm_gracefully() -> None:
         prompts=[[{"role": "user", "content": "find the button"}]],
         completions=[[{"role": "assistant", "content": "<point>0.50 0.50</point>"}]],
         gt_point=[[0.5, 0.5]],
+        point_scale=[1.0],
         instruction=["find the button"],
         image=[None],
     )

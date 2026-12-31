@@ -36,10 +36,9 @@ from scripts.correction_loop_daemon import (
 def _inject_shadow_eval(return_value: Any):
     """Inject a fake qontinui_train.evaluation.shadow_eval into sys.modules.
 
-    The real package isn't a dependency of qontinui-finetune — it lives in
-    the sibling qontinui-train repo. The daemon imports it lazily inside
-    ``_trigger_ship`` so we can route around it at test time by stocking
-    sys.modules with a shim that provides run_shadow_eval.
+    The real one needs a database and a running model. The daemon imports it
+    lazily inside ``_trigger_ship`` so we can route around it at test time by
+    stocking sys.modules with a shim that provides run_shadow_eval.
     """
     mock_mod = types.ModuleType("qontinui_train.evaluation.shadow_eval")
     mock_mod.run_shadow_eval = MagicMock(return_value=return_value)  # type: ignore[attr-defined]

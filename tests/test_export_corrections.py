@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from qontinui_train.vlm_sample import point_scale
 
 from scripts import export_corrections_to_vlm_sft as exporter
 
@@ -263,9 +264,9 @@ def test_test_reserved_entries_always_go_to_test(tmp_path: Path) -> None:
         seed=42,
     )
 
-    assert (
-        summary["per_split"]["test"] >= 1
-    ), "reserved entry did not route to test split"
+    assert summary["per_split"]["test"] >= 1, (
+        "reserved entry did not route to test split"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -318,9 +319,9 @@ def test_missing_image_is_skipped_with_warning(
 
     assert summary["total_samples"] == 1
     assert summary["excluded_missing_image"] == 1
-    assert any(
-        "Image not found" in record.getMessage() for record in caplog.records
-    ), "Expected warning about missing image"
+    assert any("Image not found" in record.getMessage() for record in caplog.records), (
+        "Expected warning about missing image"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +368,8 @@ def test_sample_shape_matches_trainer_expectation(
 
         assert img_part["image"].startswith("file:///")
         assert "Locate the following element" in text_part["text"]
+        # The trainers read the coordinate scale from this text.
+        assert point_scale(text_part["text"]) == 1000.0
         assert "<point>" in asst_msg["content"]
         assert "</point>" in asst_msg["content"]
 

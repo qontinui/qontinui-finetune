@@ -280,7 +280,7 @@ def _entry_to_vlm_sample(
 
     nx, ny = _to_normalized_thousand(center_px, image_w, image_h)
 
-    # The trainers decode this with qontinui_finetune.image_uri.
+    # The trainers decode this with qontinui_train.vlm_sample.
     uri = image_path.resolve().as_uri()
 
     user_text = _GROUND_PROMPT_TEMPLATE.format(prompt=prompt)

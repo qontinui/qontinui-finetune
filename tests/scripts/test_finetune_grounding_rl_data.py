@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 from PIL import Image
+from qontinui_train.vlm_sample import image_path_from_uri
 
-from qontinui_finetune.image_uri import image_path_from_uri
 from scripts.finetune_grounding_lora import _extract_image_path
 from scripts.finetune_grounding_rl import (
     _load_samples,
@@ -21,6 +21,12 @@ from scripts.finetune_grounding_rl import (
 
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
+
+THOUSAND_PROMPT = (
+    "Locate the following element in the screenshot and output its position as "
+    "<point>x y</point> where x and y are integers between 0 and 1000 "
+    "(normalized coordinates).\n\nElement: OK button"
+)
 
 
 def _sample(image: str, instruction: str, answer: str) -> dict[str, Any]:
@@ -103,6 +109,7 @@ def test_prm_scores_the_rows_instruction_and_image(
             "<point>0.1 0.1</point> <point>0.2 0.2</point>", "<point>0.5 0.5</point>"
         ),
         gt_point=list(ds["gt_point"]),
+        point_scale=list(ds["point_scale"]),
         instruction=list(ds["instruction"]),
         image=list(ds["image"]),
     )
@@ -112,6 +119,53 @@ def test_prm_scores_the_rows_instruction_and_image(
     assert instructions == ["click OK"] * 3
     assert steps[2] == "<point>0.5 0.5</point>"
     assert rewards == pytest.approx([1.0 + 0.5 * 0.3, 0.5 * 0.8])
+
+
+def test_mixed_scales_are_rewarded_and_shown_to_the_prm_per_row(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[list[str], list[str]]] = []
+
+    class StubPRM:
+        def score_batch(
+            self, _images: list[Any], instructions: list[str], steps: list[str]
+        ) -> list[float]:
+            calls.append((instructions, steps))
+            return [0.0] * len(steps)
+
+    uri = _png(tmp_path / "a.png", RED)
+    ds = build_dataset(
+        [
+            _sample(uri, THOUSAND_PROMPT, "<point>540 280</point>"),
+            _sample(uri, THOUSAND_PROMPT, "<point>450 280</point>"),
+            _sample(uri, "click OK", "<point>0.541 0.28</point>"),
+            _sample(uri, "click OK", "<point>0.45 0.28</point>"),
+            _sample(uri, THOUSAND_PROMPT, "<point>540 280</point>"),
+        ]
+    )
+    fn = make_reward_fn(StubPRM(), tolerance=0.05, step_reward_weight=0.5)
+    columns = {name: list(ds[name]) for name in ds.column_names if name != "prompt"}
+    rewards = fn(
+        completions=_completions(
+            "<point>550 280</point>",
+            "<point>550 280</point>",
+            "<point>0.551 0.28</point>",
+            "<point>0.551 0.28</point>",
+            "no point",
+        ),
+        **columns,
+    )
+
+    assert rewards == [1.0, 0.0, 1.0, 0.0, 0.0]
+    [(instructions, steps)] = calls
+    assert instructions == ["OK button"] * 2 + ["click OK"] * 2 + ["OK button"]
+    assert steps == [
+        "<point>0.55 0.28</point>",
+        "<point>0.55 0.28</point>",
+        "<point>0.551 0.28</point>",
+        "<point>0.551 0.28</point>",
+        "no point",
+    ]
 
 
 def test_unusable_samples_are_counted_and_skipped(
@@ -126,6 +180,8 @@ def test_unusable_samples_are_counted_and_skipped(
         json.dumps(_sample(uri, "", point)),
         json.dumps(_sample((tmp_path / "gone.png").as_uri(), "click OK", point)),
         json.dumps(_sample(uri, "click OK", "no point here")),
+        json.dumps(_sample(uri, "click OK", "<point>500 500</point>")),
+        json.dumps(_sample(uri, THOUSAND_PROMPT, "<point>500 1001</point>")),
     ]
     train = tmp_path / "train.jsonl"
     train.write_text("\n".join(lines), encoding="utf-8")
@@ -136,7 +192,8 @@ def test_unusable_samples_are_counted_and_skipped(
     assert len(ds) == 1
     assert (
         "Built 1 training rows (skipped: malformed JSON: 2, no instruction: 1, "
-        "missing image: 1, no ground truth: 1)" in caplog.text
+        "missing image: 1, no ground truth: 1, ground truth off scale: 2)"
+        in caplog.text
     )
 
 

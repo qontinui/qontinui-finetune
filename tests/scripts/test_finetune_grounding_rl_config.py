@@ -79,6 +79,7 @@ def test_reward_fn_accepts_the_keywords_trl_passes() -> None:
             [{"role": "assistant", "content": "<point>0.9 0.9</point>"}],
         ],
         gt_point=[[0.5, 0.5]] * 2,
+        point_scale=[1.0] * 2,
         instruction=["click OK"] * 2,
         image=[None] * 2,
         completion_ids=[[1], [2]],

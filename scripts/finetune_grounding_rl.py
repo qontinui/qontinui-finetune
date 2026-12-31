@@ -62,7 +62,11 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from qontinui_finetune.image_uri import image_path_from_uri
+from qontinui_train.vlm_sample import (
+    element_description,
+    image_path_from_uri,
+    point_scale,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +158,8 @@ def _image_path_from_sample(sample: dict[str, Any]) -> str | None:
             if isinstance(content, list):
                 for part in content:
                     if part.get("type") == "image":
-                        return image_path_from_uri(str(part.get("image", "")))
+                        path: str = image_path_from_uri(str(part.get("image", "")))
+                        return path
     return None
 
 
@@ -167,8 +172,13 @@ def outcome_reward(
     completion: str,
     gt_point: tuple[float, float] | None,
     tolerance: float,
+    *,
+    scale: float,
 ) -> float:
     """Reward 1.0 if predicted point is within ``tolerance`` of GT, else 0.
+
+    ``tolerance`` is a fraction of a screen side; ``scale`` is the length of
+    that side in the points' own coordinates (1 or 1000).
 
     Mirrors ``grounding_eval.is_within_tolerance`` so training-time rewards
     stay consistent with eval-time accuracy.
@@ -180,7 +190,7 @@ def outcome_reward(
         return 0.0
     dx = pred[0] - gt_point[0]
     dy = pred[1] - gt_point[1]
-    return 1.0 if math.sqrt(dx * dx + dy * dy) <= tolerance else 0.0
+    return 1.0 if math.sqrt(dx * dx + dy * dy) <= tolerance * scale else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +219,15 @@ def parse_action_steps(completion: str) -> list[str]:
     return [f"<point>{x} {y}</point>" for x, y in points]
 
 
+def _prm_step(step: str, scale: float) -> str:
+    """Return ``step`` with its point in the 0-to-1 coordinates the PRM knows."""
+    point = parse_point(step)
+    if scale == 1.0 or point is None:
+        return step
+    x, y = point
+    return f"<point>{x / scale:.2f} {y / scale:.2f}</point>"
+
+
 # ---------------------------------------------------------------------------
 # Reward function factory
 # ---------------------------------------------------------------------------
@@ -228,7 +247,12 @@ def make_reward_fn(
 
     trl passes every dataset column to the reward function as a keyword list
     with one entry per completion, so each completion is scored against the
-    ground truth and screenshot of its own row (see :func:`build_dataset`).
+    ground truth, coordinate scale and screenshot of its own row (see
+    :func:`build_dataset`).
+
+    The PRM is trained on bare element descriptions and 0-to-1 points, and it
+    truncates long text, so it is given those rather than the full prompt and
+    the raw completion.
 
     Parameters
     ----------
@@ -244,8 +268,8 @@ def make_reward_fn(
     Returns
     -------
     callable
-        ``reward_fn(completions, gt_point, instruction, image, **kwargs) ->
-        list[float]`` as expected by ``GRPOTrainer``.
+        ``reward_fn(completions, gt_point, point_scale, instruction, image,
+        **kwargs) -> list[float]`` as expected by ``GRPOTrainer``.
     """
     warned_no_prm = {"flag": False}
     warned_fallback_single_step = {"flag": False}
@@ -253,14 +277,15 @@ def make_reward_fn(
     def reward_fn(
         completions: list[list[dict[str, Any]]],
         gt_point: list[list[float]],
+        point_scale: list[float],
         instruction: list[str],
         image: list[Any],
         **_: Any,
     ) -> list[float]:
         texts = [_completion_text(c) for c in completions]
         outcome = [
-            outcome_reward(text, (gt[0], gt[1]), tolerance)
-            for text, gt in zip(texts, gt_point, strict=True)
+            outcome_reward(text, (gt[0], gt[1]), tolerance, scale=scale)
+            for text, gt, scale in zip(texts, gt_point, point_scale, strict=True)
         ]
 
         if prm_inferencer is None:
@@ -277,9 +302,10 @@ def make_reward_fn(
         prm_instructions: list[str] = []
         prm_steps: list[str] = []
         prm_owner: list[int] = []  # maps each PRM input back to completion idx
-        for idx, (text, instr, img) in enumerate(
-            zip(texts, instruction, image, strict=True)
+        for idx, (text, instr, img, scale) in enumerate(
+            zip(texts, instruction, image, point_scale, strict=True)
         ):
+            description = element_description(instr)
             steps = parse_action_steps(text)
             if len(steps) <= 1 and not warned_fallback_single_step["flag"]:
                 logger.warning(
@@ -290,8 +316,8 @@ def make_reward_fn(
                 warned_fallback_single_step["flag"] = True
             for step in steps:
                 prm_images.append(img)
-                prm_instructions.append(instr)
-                prm_steps.append(step)
+                prm_instructions.append(description)
+                prm_steps.append(_prm_step(step, scale))
                 prm_owner.append(idx)
 
         if not prm_steps:
@@ -458,8 +484,8 @@ def build_dataset(samples: list[dict[str, Any]], malformed: int = 0) -> Any:
     ``prompt`` holds the instruction as plain string content. trl puts the
     ``image`` column in front of it, which is the turn the SFT stage trains on.
     Copying the SFT record's own image part instead makes trl raise, because
-    that part already carries a path. ``gt_point`` and ``instruction`` are read
-    by the reward function.
+    that part already carries a path. ``gt_point``, ``point_scale`` and
+    ``instruction`` are read by the reward function.
     """
     from datasets import Dataset, Image
 
@@ -469,23 +495,28 @@ def build_dataset(samples: list[dict[str, Any]], malformed: int = 0) -> Any:
         "no instruction": 0,
         "missing image": 0,
         "no ground truth": 0,
+        "ground truth off scale": 0,
     }
     for sample in samples:
         instruction = _prompt_text_from_sample(sample)
         image_path = _image_path_from_sample(sample)
         gt_point = _gt_point_from_sample(sample)
+        scale = point_scale(instruction)
         if not instruction:
             skipped["no instruction"] += 1
         elif not image_path or not Path(image_path).is_file():
             skipped["missing image"] += 1
         elif gt_point is None:
             skipped["no ground truth"] += 1
+        elif not all(0.0 <= value <= scale for value in gt_point):
+            skipped["ground truth off scale"] += 1
         else:
             rows.append(
                 {
                     "prompt": [{"role": "user", "content": instruction}],
                     "image": image_path,
                     "gt_point": list(gt_point),
+                    "point_scale": scale,
                     "instruction": instruction,
                 }
             )
@@ -673,7 +704,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--tolerance",
         type=float,
         default=0.05,
-        help="Acc@center tolerance for outcome reward.",
+        help="Outcome-reward tolerance, as a fraction of a screen side.",
     )
 
     # Training knobs
