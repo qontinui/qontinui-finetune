@@ -6,7 +6,9 @@ centralized training bundle, all OCR-detected text regions must be
 redacted with configurable policy. Short UI chrome labels (e.g. "Save",
 "Cancel") can optionally be preserved so the model still learns to
 ground them; longer body text (email subjects, document contents) is
-always masked.
+always masked. Only text the OCR detects can be masked: EasyOCR ignores
+boxes of 20 pixels or less, and may split a widely spaced line into
+pieces short enough to pass for labels.
 
 Backend selection
 -----------------
@@ -63,7 +65,8 @@ class RedactionPolicy:
         fill: RGB fill color for the mask rectangle. Default is black.
         rules_version: Raised whenever the masking rules change, so that
             :meth:`policy_hash` tells old exports from new ones. Version 1
-            left low-confidence text visible.
+            left low-confidence text visible, and with Tesseract every short
+            word.
     """
 
     preserve_ui_labels: bool = True
@@ -173,27 +176,40 @@ def _try_pytesseract_backend() -> _OCRBackend | None:
                 data = pytesseract.image_to_data(
                     rgb, output_type=pytesseract.Output.DICT
                 )
-            results: list[tuple[str, int, int, int, int, float]] = []
-            n = len(data.get("text", []))
-            for i in range(n):
-                text = data["text"][i]
+            # Tesseract returns one row per word. Join the words of a line, or every
+            # word of a sentence would pass for a short UI label.
+            lines: dict[
+                tuple[int, int, int], list[tuple[str, int, int, int, int, float]]
+            ]
+            lines = {}
+            for i, text in enumerate(data.get("text", [])):
                 if not text or not text.strip():
                     continue
                 try:
-                    conf = float(data["conf"][i])
+                    # 0-100, or -1 when Tesseract has no confidence to give.
+                    conf = max(float(data["conf"][i]), 0.0) / 100.0
                 except (TypeError, ValueError):
-                    continue
-                # pytesseract reports -1 for "no confidence available"
-                if conf < 0:
-                    continue
-                # Normalize pytesseract's 0-100 range to 0.0-1.0 so the
-                # policy's min_confidence is comparable across backends.
-                conf_norm = conf / 100.0
-                x = int(data["left"][i])
-                y = int(data["top"][i])
-                w = int(data["width"][i])
-                h = int(data["height"][i])
-                results.append((text, x, y, w, h, conf_norm))
+                    conf = 0.0
+                left, top = int(data["left"][i]), int(data["top"][i])
+                right = left + int(data["width"][i])
+                bottom = top + int(data["height"][i])
+                key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+                lines.setdefault(key, []).append((text, left, top, right, bottom, conf))
+
+            results: list[tuple[str, int, int, int, int, float]] = []
+            for words in lines.values():
+                texts, lefts, tops, rights, bottoms, confs = zip(*words, strict=True)
+                x, y = min(lefts), min(tops)
+                results.append(
+                    (
+                        " ".join(texts),
+                        x,
+                        y,
+                        max(rights) - x,
+                        max(bottoms) - y,
+                        min(confs),
+                    )
+                )
             return results
 
     return _TesseractBackend()

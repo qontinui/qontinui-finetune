@@ -21,6 +21,7 @@ import math
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -241,6 +242,44 @@ def test_label_is_kept_only_when_the_ocr_is_sure(
     assert _region_is_blacked_out(out_path, (10, 10, 50, 30)) is masked
 
 
+def test_tesseract_words_are_judged_as_a_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image  # type: ignore[import-not-found]
+
+    from qontinui_finetune import redact
+
+    # Line 1 is a sentence, line 2 a label, line 3 a label without a confidence.
+    rows = [(1, word, 95) for word in "Dear Alice your password is hunter2".split()]
+    rows += [(2, "Save", 95), (2, "as", 95), (3, "Open", -1)]
+    data: dict[str, list[object]] = {
+        "text": [text for _, text, _ in rows],
+        "conf": [conf for _, _, conf in rows],
+        "left": [10 + 40 * (i if i < 6 else i - 6) for i in range(len(rows))],
+        "top": [30 * line for line, _, _ in rows],
+        "width": [30] * len(rows),
+        "height": [15] * len(rows),
+        "block_num": [1] * len(rows),
+        "par_num": [1] * len(rows),
+        "line_num": [line for line, _, _ in rows],
+    }
+    fake = SimpleNamespace(
+        get_tesseract_version=lambda: "5",
+        image_to_data=lambda image, output_type: data,
+        Output=SimpleNamespace(DICT="dict"),
+    )
+    monkeypatch.setitem(sys.modules, "pytesseract", fake)
+    image_path = tmp_path / "shot.png"
+    Image.new("RGB", (300, 150), color=(255, 255, 255)).save(image_path)
+
+    backend = redact._try_pytesseract_backend()
+    out_path = redact_image(image_path, RedactionPolicy(), backend=backend)
+
+    assert _region_is_blacked_out(out_path, (10, 30, 240, 45))
+    assert not _region_is_blacked_out(out_path, (10, 60, 80, 75))
+    assert _region_is_blacked_out(out_path, (10, 90, 120, 105), threshold=0.2)
+
+
 # ---------------------------------------------------------------------------
 # Test 3: policy_hash is stable and sensitive to config changes
 # ---------------------------------------------------------------------------
@@ -267,6 +306,11 @@ def test_policy_hash_stable_across_runs() -> None:
 
     p8 = RedactionPolicy(fill=(255, 0, 0))
     assert p8.policy_hash() != p1.policy_hash()
+
+    # Exports made under the first rules carry this hash for the default policy.
+    assert p1.policy_hash() != (
+        "4fe696aba2312c5668ece43ffd67dec46e122cf1bad80e1aaf25a6a64ea61b26"
+    )
 
     # Hash is hex-64 (SHA-256).
     h = p1.policy_hash()
@@ -435,6 +479,41 @@ def test_centralized_export_produces_manifest_and_redacts(tmp_path: Path) -> Non
     )
     assert "redacted-images" in image_uri
     assert str(img_path.resolve().as_posix()).lstrip("/") not in image_uri
+
+
+def test_export_drops_images_redacted_by_an_earlier_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qontinui_finetune import redact
+    from scripts import export_corrections_to_vlm_sft as exporter
+
+    class Backend:
+        def detect(
+            self, image_path: Path
+        ) -> list[tuple[str, int, int, int, int, float]]:
+            return [("Save", 0, 0, 64, 48, 0.2)]
+
+    monkeypatch.setattr(redact, "_select_backend", Backend)
+    img = tmp_path / "img.png"
+    _make_png(img)
+    jsonl = tmp_path / "corrections.jsonl"
+    _write_entry(jsonl, image_path=img, private=False)
+    redacted_dir = tmp_path / "out" / "redacted-images"
+    redacted_dir.mkdir(parents=True)
+    _make_png(redacted_dir / "deadbeefcafebabe.png")  # this entry, never masked
+    _make_png(redacted_dir / "no-longer-exported.png")
+
+    exporter.export_corrections(
+        corrections_jsonl=jsonl,
+        output_dir=tmp_path / "out",
+        include_private=False,
+        split=(1.0, 0.0, 0.0),
+        seed=42,
+        centralized_export=True,
+    )
+
+    (image,) = redacted_dir.iterdir()
+    assert _region_is_blacked_out(image, (0, 0, 64, 48))
 
 
 def test_local_only_skips_redaction(tmp_path: Path) -> None:

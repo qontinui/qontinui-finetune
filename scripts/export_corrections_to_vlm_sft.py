@@ -545,6 +545,9 @@ def export_corrections(
         policy_hash = policy.policy_hash()
         redacted_dir = output_dir / "redacted-images"
         redacted_dir.mkdir(parents=True, exist_ok=True)
+        # Images from an earlier export may have been masked under other rules.
+        for stale in redacted_dir.glob("*.png"):
+            stale.unlink()
 
     # Bucket by domain; collect reserved-for-test separately so they
     # don't inflate the ratio split.
