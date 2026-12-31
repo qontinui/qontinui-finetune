@@ -132,7 +132,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=Path("dataset/vga-sft"),
-        help="Directory to write vlm_{train,val,test}.jsonl and summary.json",
+        help="Directory to write vlm_{train,val,test}.jsonl and summary.json. "
+        "A centralized export also replaces the PNGs in its redacted-images folder.",
     )
     parser.add_argument(
         "--include-private",
@@ -537,6 +538,7 @@ def export_corrections(
     policy = None
     policy_hash: str | None = None
     redacted_dir: Path | None = None
+    redacted_this_run: set[Path] = set()
     manifest_records: list[dict[str, Any]] = []
     if centralized_export:
         from qontinui_finetune.redact import RedactionPolicy, redact_image
@@ -545,9 +547,6 @@ def export_corrections(
         policy_hash = policy.policy_hash()
         redacted_dir = output_dir / "redacted-images"
         redacted_dir.mkdir(parents=True, exist_ok=True)
-        # Images from an earlier export may have been masked under other rules.
-        for stale in redacted_dir.glob("*.png"):
-            stale.unlink()
 
     # Bucket by domain; collect reserved-for-test separately so they
     # don't inflate the ratio split.
@@ -611,12 +610,15 @@ def export_corrections(
                 ).hexdigest()[:16]
             )
             redacted_path = redacted_dir / f"{sha_hint}.png"
-            if not redacted_path.exists():
+            # An image left by an earlier export may have been masked under other
+            # rules, so only one written by this run is reused.
+            if redacted_path not in redacted_this_run:
                 redact_image(
                     image_path=original_path,
                     policy=policy,
                     out_path=redacted_path,
                 )
+                redacted_this_run.add(redacted_path)
             _rewrite_sample_image_uri(sample, redacted_path)
             manifest_records.append(
                 {
@@ -633,6 +635,10 @@ def export_corrections(
             reserved_test_by_domain[target_process].append(sample)
         else:
             samples_by_domain[target_process].append(sample)
+
+    if redacted_dir is not None:
+        for leftover in set(redacted_dir.glob("*.png")) - redacted_this_run:
+            leftover.unlink()
 
     train, val, test, per_domain_counts = _stratified_split(
         samples_by_domain=dict(samples_by_domain),

@@ -493,7 +493,6 @@ def test_export_drops_images_redacted_by_an_earlier_export(
         ) -> list[tuple[str, int, int, int, int, float]]:
             return [("Save", 0, 0, 64, 48, 0.2)]
 
-    monkeypatch.setattr(redact, "_select_backend", Backend)
     img = tmp_path / "img.png"
     _make_png(img)
     jsonl = tmp_path / "corrections.jsonl"
@@ -503,14 +502,26 @@ def test_export_drops_images_redacted_by_an_earlier_export(
     _make_png(redacted_dir / "deadbeefcafebabe.png")  # this entry, never masked
     _make_png(redacted_dir / "no-longer-exported.png")
 
-    exporter.export_corrections(
-        corrections_jsonl=jsonl,
-        output_dir=tmp_path / "out",
-        include_private=False,
-        split=(1.0, 0.0, 0.0),
-        seed=42,
-        centralized_export=True,
-    )
+    def export() -> None:
+        exporter.export_corrections(
+            corrections_jsonl=jsonl,
+            output_dir=tmp_path / "out",
+            include_private=False,
+            split=(1.0, 0.0, 0.0),
+            seed=42,
+            centralized_export=True,
+        )
+
+    # Without OCR the export fails and leaves the earlier one alone.
+    with monkeypatch.context() as no_ocr:
+        no_ocr.setattr(redact, "_try_qontinui_hal_backend", lambda: None)
+        no_ocr.setattr(redact, "_try_pytesseract_backend", lambda: None)
+        with pytest.raises(RuntimeError, match="No OCR backend"):
+            export()
+    assert len(list(redacted_dir.iterdir())) == 2
+
+    monkeypatch.setattr(redact, "_select_backend", Backend)
+    export()
 
     (image,) = redacted_dir.iterdir()
     assert _region_is_blacked_out(image, (0, 0, 64, 48))
