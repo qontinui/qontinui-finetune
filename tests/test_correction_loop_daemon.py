@@ -4,6 +4,7 @@ Covers the retrain + ship state machine end-to-end with heavy mocking:
 - subprocess.Popen is patched so no real trainer ever spawns
 - shadow_eval.run_shadow_eval is patched so no real PG hit
 - _reload_llama_swap is patched so no real docker restart
+- _wait_until_served is patched, and tested apart against a local server
 - _apply_post_merge_patches is patched so no real JSON edits
 
 Split into three groups:
@@ -15,16 +16,22 @@ Split into three groups:
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
+import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import DEFAULT, MagicMock, create_autospec, patch
 
 import pytest
+import yaml  # type: ignore[import-not-found]
+from PIL import Image
 from qontinui_train.evaluation.shadow_eval import (
     run_shadow_eval as real_run_shadow_eval,
 )
@@ -37,6 +44,10 @@ from scripts.correction_loop_daemon import (
     _evaluate_ship_gate,
     tick,
 )
+from scripts.export_corrections_to_vlm_sft import _iter_entries
+
+# A copy of docker/llama-swap/config.yaml in the qontinui repository.
+_DEPLOYED_CONFIG = Path(__file__).parent / "data" / "llama-swap-config.yaml"
 
 # The run timestamp used in the lockfiles written here.
 _RUN_TS = "20260421T000000Z"
@@ -103,6 +114,19 @@ def _write_corrections(
         for entry in entries:
             f.write(json.dumps(entry))
             f.write("\n")
+
+
+def _add_corrections(corrections_dir: Path, count: int) -> None:
+    entry = {"target_process": "notepad++.exe", "private": False}
+    with (corrections_dir / "corrections.jsonl").open("a", encoding="utf-8") as f:
+        f.write(f"{json.dumps(entry)}\n" * count)
+
+
+def _write_lock(config: DaemonConfig, **content: Any) -> None:
+    config.corrections_dir.mkdir(parents=True, exist_ok=True)
+    (config.corrections_dir / ".retrain.lock").write_text(
+        json.dumps({"status": "training", **content})
+    )
 
 
 def _make_config(
@@ -287,6 +311,7 @@ class TestRetrainTick:
         assert lock["pid"] == 12345
         assert lock["status"] == "training"
         assert lock["candidate_model"] == "qontinui-grounding-v6"
+        assert lock["correction_counts"] == {"notepad++.exe": 205}
 
     def test_second_tick_while_training_is_a_noop(self, tmp_path: Path) -> None:
         _seed_high_correction_count(tmp_path)
@@ -398,24 +423,35 @@ def _shipping_config(tmp_path: Path) -> DaemonConfig:
     return config
 
 
-def _tick_ready(
-    config: DaemonConfig, *, reload_error: Exception | None = None, **shadow_eval: Any
-) -> MagicMock:
-    """Tick once with a finished trainer. Returns the run_shadow_eval mock."""
+@contextlib.contextmanager
+def _fake_world(
+    *, reload: Any = None, wait: Any = None, database: Any = None, **shadow_eval: Any
+) -> Iterator[types.SimpleNamespace]:
+    """Replace everything a ship reaches outside its files.
+
+    Each argument is the mock's side effect. The trainer has ended.
+    """
     with (
         patch.object(daemon_mod, "_is_pid_alive", return_value=False),
         patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
         patch.object(
-            daemon_mod,
-            "_reload_llama_swap",
-            return_value="fake-reload",
-            side_effect=reload_error,
-        ),
+            daemon_mod, "_reload_llama_swap", return_value="fake", side_effect=reload
+        ) as reload_mock,
+        patch.object(daemon_mod, "_wait_until_served", side_effect=wait) as wait_mock,
+        patch.object(daemon_mod, "_check_database", side_effect=database),
         _inject_shadow_eval(**shadow_eval) as shadow_mod,
     ):
+        yield types.SimpleNamespace(
+            reload=reload_mock, wait=wait_mock, evaluate=shadow_mod.run_shadow_eval
+        )
+
+
+def _tick_ready(config: DaemonConfig, **world: Any) -> MagicMock:
+    """Tick once with a finished trainer. Returns the run_shadow_eval mock."""
+    with _fake_world(**world) as fake:
         tick(config)
-    run_shadow_eval: MagicMock = shadow_mod.run_shadow_eval
-    return run_shadow_eval
+    evaluate: MagicMock = fake.evaluate
+    return evaluate
 
 
 def _last_decision(config: DaemonConfig) -> dict[str, Any]:
@@ -426,17 +462,40 @@ def _last_decision(config: DaemonConfig) -> dict[str, Any]:
     return record
 
 
-def _assert_not_shipped(config: DaemonConfig, original_yaml: str) -> dict[str, Any]:
-    """Check nothing was swapped. Returns the one recorded decision."""
-    assert config.llama_swap_config.read_text() == original_yaml
+def _assert_restored(config: DaemonConfig, original: bytes) -> None:
+    """Check that no trace of an evaluation is left."""
+    assert config.llama_swap_config.read_bytes() == original
     assert not config.candidate_live_dir.exists()
-    assert not (config.corrections_dir / ".retrain.lock").exists()
+    assert (_run_dir(config) / "merged" / "config.json").exists()
+    assert not _evaluation_file(config).exists()
+
+
+def _assert_not_shipped(config: DaemonConfig, original: bytes) -> dict[str, Any]:
+    """Check nothing was swapped. Returns the one recorded decision."""
+    _assert_restored(config, original)
+    assert not _lock_file(config).exists()
     record = _last_decision(config)
     assert record["shipped"] is False
     return record
 
 
+def _evaluation_file(config: DaemonConfig) -> Path:
+    return config.corrections_dir / ".evaluation.json"
+
+
+def _lock_file(config: DaemonConfig) -> Path:
+    return config.corrections_dir / ".retrain.lock"
+
+
+def _models(config: DaemonConfig) -> dict[str, Any]:
+    models: dict[str, Any] = yaml.safe_load(config.llama_swap_config.read_text())[
+        "models"
+    ]
+    return models
+
+
 _RUN_MODEL_PATH = f"/models/qontinui-grounding-v6-candidate-{_RUN_TS}/merged"
+_VLLM = "/opt/venvs/vllm/bin/vllm serve "
 
 
 def _config_entry(name: str, server: str, model_path: str, aliases: list[str]) -> str:
@@ -462,49 +521,43 @@ def _config_entry(name: str, server: str, model_path: str, aliases: list[str]) -
 def _make_config_yaml(
     path: Path,
     *,
-    key: str = "qontinui-grounding-v6",
+    key: str | None = None,
     alias: str = "grounding-v6",
-    server: str = "/opt/venvs/vllm/bin/vllm serve ",
     model_path: str = _RUN_MODEL_PATH,
+    server: str = _VLLM,
 ) -> None:
-    """Write a llama-swap config in which a person has added the candidate."""
-    vllm = "/opt/venvs/vllm/bin/vllm serve "
+    """Write a llama-swap config, with a third entry when ``key`` is given.
+
+    ``server`` is how the baseline's command names its model.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    text = (
+        "# A comment, which YAML libraries drop.\n"
         "healthCheckTimeout: 900\nlogLevel: info\nstartPort: 5800\n\nmodels:"
         + _config_entry(
             "qontinui-grounding-v1",
-            vllm,
+            _VLLM,
             "/models/qontinui-grounding-v1",
             ["qontinui-grounding", "grounding-v1"],
         )
         + _config_entry(
             "qontinui-grounding-v5",
-            vllm,
+            server,
             "/models/qontinui-grounding-v5",
             ["grounding-v5"],
         )
-        + _config_entry(key, server, model_path, [alias]),
-        encoding="utf-8",
     )
+    if key is not None:
+        text += _config_entry(key, _VLLM, model_path, [alias])
+    path.write_text(text, encoding="utf-8")
 
 
 class TestShipTick:
     def test_ship_blocks_when_gate_fails(self, tmp_path: Path) -> None:
-        _seed_high_correction_count(tmp_path)
-        config = _make_config(
-            tmp_path,
-            auto_retrain=True,
-            auto_ship=True,
-            pg_url="postgresql://user:pw@localhost/x",
-        )
-        _make_config_yaml(config.llama_swap_config)
-        merged_dir = _make_ready_candidate(tmp_path, config)
-
-        # Capture the original config text for the post-assertion.
-        original_yaml = config.llama_swap_config.read_text()
-
-        failing_report = _make_fake_shadow_report(
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        report = _make_fake_shadow_report(
             "failed",
             {
                 "notepad++.exe": _PASSING_DOMAIN,
@@ -512,92 +565,33 @@ class TestShipTick:
             },
         )
 
-        reload_calls: list[Any] = []
-        with (
-            patch.object(daemon_mod, "_is_pid_alive", return_value=False),
-            patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
-            _inject_shadow_eval(
-                return_value=failing_report,
-            ),
-            patch.object(
-                daemon_mod,
-                "_reload_llama_swap",
-                side_effect=lambda c: reload_calls.append(c),
-            ),
-        ):
+        with _fake_world(return_value=report) as fake:
             tick(config)
 
-        # Config YAML must NOT be modified.
-        assert config.llama_swap_config.read_text() == original_yaml
-        # Reload must NOT be triggered.
-        assert reload_calls == []
-        # Lockfile cleared (training cycle done, blocked ship or not).
-        assert not (config.corrections_dir / ".retrain.lock").exists()
-        # Candidate dir stays in *-candidate form (not promoted).
-        assert not config.candidate_live_dir.exists()
-        assert merged_dir.exists()
+        record = _assert_not_shipped(config, original)
+        assert [d["target_process"] for d in record["blocking_domains"]] == [
+            "obs64.exe"
+        ]
+        # Once to add the candidate and once to remove it.
+        assert fake.reload.call_count == 2
 
-        # Ship history records the block.
-        history = (config.corrections_dir / ".ship-history.jsonl").read_text()
-        records = [json.loads(line) for line in history.splitlines() if line]
-        assert len(records) == 1
-        assert records[0]["shipped"] is False
-        assert any(
-            d["target_process"] == "obs64.exe" for d in records[0]["blocking_domains"]
-        )
-
-    def test_ship_succeeds_when_all_domains_lift(self, tmp_path: Path) -> None:
-        _seed_high_correction_count(tmp_path)
-        config = _make_config(
-            tmp_path,
-            auto_retrain=True,
-            auto_ship=True,
-            pg_url="postgresql://user:pw@localhost/x",
-        )
-        _make_config_yaml(config.llama_swap_config)
+    def test_ship_from_the_deployed_config(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        shutil.copy(_DEPLOYED_CONFIG, config.llama_swap_config)
+        before = _models(config)
         merged_dir = _make_ready_candidate(tmp_path, config)
 
-        passing_report = _make_fake_shadow_report(
-            "passed",
-            {"notepad++.exe": _PASSING_DOMAIN, "obs64.exe": _PASSING_DOMAIN},
-        )
-
-        reload_calls: list[Any] = []
-
-        def _fake_reload(c: Any) -> str:
-            reload_calls.append(c)
-            return "fake-reload"
-
-        with (
-            patch.object(daemon_mod, "_is_pid_alive", return_value=False),
-            patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
-            _inject_shadow_eval(
-                return_value=passing_report,
-            ),
-            patch.object(
-                daemon_mod,
-                "_reload_llama_swap",
-                side_effect=_fake_reload,
-            ),
-        ):
+        with _fake_world(return_value=_passing_report()) as fake:
             tick(config)
 
-        # Candidate promoted: output_dir/merged → live_dir.
-        # (The daemon renames the merged dir, not the candidate output_dir.)
-        assert config.candidate_live_dir.exists()
+        # The daemon renames the merged dir, not the run's directory.
+        assert (config.candidate_live_dir / "config.json").exists()
         assert not merged_dir.exists()
+        assert list(tmp_path.glob("*.new")) == []
 
-        # Config YAML rewritten.
-        new_text = config.llama_swap_config.read_text()
-        # atomic rename leaves no .new file behind
-        assert not config.llama_swap_config.with_name(
-            config.llama_swap_config.name + ".new"
-        ).exists()
-
-        import yaml  # type: ignore[import-not-found]
-
-        parsed = yaml.safe_load(new_text)
-        assert parsed["models"]["qontinui-grounding-v6"]["cmd"].split() == [
+        after = _models(config)
+        candidate = after.pop("qontinui-grounding-v6")
+        assert candidate["cmd"].split() == [
             "/opt/venvs/vllm/bin/vllm",
             "serve",
             "/models/qontinui-grounding-v6",
@@ -612,74 +606,43 @@ class TestShipTick:
             "--max-model-len",
             "8192",
         ]
-        # The shipping alias moved; everyone kept their own.
-        assert {k: v["aliases"] for k, v in parsed["models"].items()} == {
-            "qontinui-grounding-v1": ["grounding-v1"],
-            "qontinui-grounding-v5": ["grounding-v5"],
-            "qontinui-grounding-v6": ["grounding-v6", "qontinui-grounding"],
-        }
+        assert candidate["useModelName"] == "qontinui-grounding-v6"
+        assert candidate["aliases"] == ["grounding-v6", "qontinui-grounding"]
+        # Nothing else changed but the holder of the shipping alias.
+        before["qontinui-grounding-v1"]["aliases"].remove("qontinui-grounding")
+        assert after == before
 
-        # Reload was triggered.
-        assert len(reload_calls) == 1
-        # Lockfile cleared.
-        assert not (config.corrections_dir / ".retrain.lock").exists()
-        # History recorded the ship.
-        history = (config.corrections_dir / ".ship-history.jsonl").read_text()
-        records = [json.loads(line) for line in history.splitlines() if line]
-        assert len(records) == 1
-        assert records[0]["shipped"] is True
-        assert records[0]["swapped_from"] == "qontinui-grounding-v5"
-        assert records[0]["swapped_to"] == "qontinui-grounding-v6"
+        assert fake.reload.call_count == 2
+        assert not _lock_file(config).exists()
+        assert not _evaluation_file(config).exists()
+        record = _last_decision(config)
+        assert record["shipped"] is True
+        assert record["swapped_from"] == "qontinui-grounding-v5"
+        assert record["swapped_to"] == "qontinui-grounding-v6"
+        assert record["alias_taken_from"] == "qontinui-grounding-v1"
 
     def test_ship_intent_only_when_flag_disabled(self, tmp_path: Path) -> None:
-        _seed_high_correction_count(tmp_path)
-        config = _make_config(
-            tmp_path,
-            auto_retrain=True,
-            auto_ship=False,
-            pg_url="postgresql://user:pw@localhost/x",
-        )
-        _make_config_yaml(config.llama_swap_config)
-        merged_dir = _make_ready_candidate(tmp_path, config)
+        config = _shipping_config(tmp_path)
+        config.auto_ship = False
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
 
-        original_yaml = config.llama_swap_config.read_text()
-
-        with (
-            patch.object(daemon_mod, "_is_pid_alive", return_value=False),
-            patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
-        ):
+        with _fake_world(return_value=_passing_report()) as fake:
             tick(config)
 
-        # Config untouched; candidate still at *-candidate.
-        assert config.llama_swap_config.read_text() == original_yaml
-        assert not config.candidate_live_dir.exists()
-        assert merged_dir.exists()
+        fake.reload.assert_not_called()
+        fake.evaluate.assert_not_called()
+        _assert_restored(config, original)
 
     def test_missing_merged_config_clears_lock(self, tmp_path: Path) -> None:
         """Trainer died without producing a merged checkpoint."""
-        _seed_high_correction_count(tmp_path)
-        config = _make_config(
-            tmp_path, auto_retrain=True, auto_ship=True, pg_url="postgresql://u:p@h/x"
-        )
+        config = _shipping_config(tmp_path)
+        _run_dir(config).mkdir(parents=True)
+        _write_lock(config, pid=99999, output_dir=str(_run_dir(config)))
 
-        # Lockfile with dead PID but an empty output directory.
-        _run_dir(config).mkdir(parents=True, exist_ok=True)
-        config.corrections_dir.mkdir(parents=True, exist_ok=True)
-        (config.corrections_dir / ".retrain.lock").write_text(
-            json.dumps(
-                {
-                    "pid": 99999,
-                    "started_at": "2026-04-21T00:00:00Z",
-                    "output_dir": str(_run_dir(config)),
-                    "status": "training",
-                }
-            )
-        )
+        _tick_ready(config, return_value=_passing_report()).assert_not_called()
 
-        with patch.object(daemon_mod, "_is_pid_alive", return_value=False):
-            tick(config)
-
-        assert not (config.corrections_dir / ".retrain.lock").exists()
+        assert not _lock_file(config).exists()
 
 
 class TestShipObeysReport:
@@ -688,7 +651,7 @@ class TestShipObeysReport:
     ) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        original_yaml = config.llama_swap_config.read_text()
+        original = config.llama_swap_config.read_bytes()
         domain = {
             "delta_pp": 8.0,
             "gate": "failed",
@@ -698,7 +661,7 @@ class TestShipObeysReport:
 
         _tick_ready(config, return_value=report)
 
-        record = _assert_not_shipped(config, original_yaml)
+        record = _assert_not_shipped(config, original)
         assert record["reason"] == "gate-blocked: failed"
         assert record["blocking_domains"] == [
             {"target_process": "a.exe", "delta_pp": 8.0},
@@ -709,7 +672,7 @@ class TestShipObeysReport:
     def test_domain_without_a_delta_is_recorded(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        original_yaml = config.llama_swap_config.read_text()
+        original = config.llama_swap_config.read_bytes()
         report = _make_fake_shadow_report(
             "not_enough_evidence",
             {"a.exe": {"delta_pp": None, "gate": "not_enough_evidence"}},
@@ -717,7 +680,7 @@ class TestShipObeysReport:
 
         _tick_ready(config, return_value=report)
 
-        record = _assert_not_shipped(config, original_yaml)
+        record = _assert_not_shipped(config, original)
         assert record["reason"] == "gate-blocked: not_enough_evidence"
         assert record["blocking_domains"] == [
             {"target_process": "a.exe", "delta_pp": None}
@@ -750,20 +713,27 @@ class TestShipObeysReport:
 
         _tick_ready(config, return_value=_passing_report()).assert_called_once()
 
-    def test_lockfile_without_dataset_dir_does_not_ship(self, tmp_path: Path) -> None:
+
+class TestRefusedBeforeLlamaSwapIsTouched:
+    """Waiting would not help, so these end the run at once."""
+
+    def _refusal(self, config: DaemonConfig) -> str:
+        """Tick, check that llama-swap was left alone, and return the reason."""
+        original = config.llama_swap_config.read_bytes()
+        with _fake_world(return_value=_passing_report()) as fake:
+            tick(config)
+        fake.reload.assert_not_called()
+        fake.evaluate.assert_not_called()
+        return str(_assert_not_shipped(config, original)["reason"])
+
+    def test_lockfile_without_dataset_dir(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        lock_path = config.corrections_dir / ".retrain.lock"
-        lock = json.loads(lock_path.read_text())
+        lock = json.loads(_lock_file(config).read_text())
         del lock["dataset_dir"]
-        lock_path.write_text(json.dumps(lock))
-        original_yaml = config.llama_swap_config.read_text()
+        _lock_file(config).write_text(json.dumps(lock))
 
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
-
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, original_yaml)
-        assert "no dataset_dir" in record["reason"]
+        assert "no dataset_dir" in self._refusal(config)
 
     @pytest.mark.parametrize(
         ("name", "content", "problem"),
@@ -773,7 +743,7 @@ class TestShipObeysReport:
             ("vlm_train.jsonl", "", "is empty"),
         ],
     )
-    def test_incomplete_training_files_do_not_ship(
+    def test_incomplete_training_files(
         self, tmp_path: Path, name: str, content: str | None, problem: str
     ) -> None:
         config = _shipping_config(tmp_path)
@@ -782,124 +752,129 @@ class TestShipObeysReport:
         path.unlink()
         if content is not None:
             path.write_text(content)
-        original_yaml = config.llama_swap_config.read_text()
 
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
+        assert f"{name} {problem}" in self._refusal(config)
 
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, original_yaml)
-        assert f"{name} {problem}" in record["reason"]
+    def test_no_database_url(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        config.pg_url = None
+        _make_ready_candidate(tmp_path, config)
 
-    def test_eval_that_could_not_measure_does_not_ship(self, tmp_path: Path) -> None:
+        assert self._refusal(config) == "QONTINUI_PG_URL missing"
+
+    @pytest.mark.parametrize("text", ["models: [", "", "logLevel: info\n"])
+    def test_unreadable_config(self, tmp_path: Path, text: str) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        original_yaml = config.llama_swap_config.read_text()
+        config.llama_swap_config.write_text(text)
 
-        _tick_ready(config, side_effect=RuntimeError("database query failed"))
-
-        record = _assert_not_shipped(config, original_yaml)
-        assert record["reason"] == "shadow_eval failed: database query failed"
-        assert "report" not in record
-
-    def test_unfinished_checkpoint_does_not_ship(self, tmp_path: Path) -> None:
-        """config.json is written before the weights, so it proves nothing."""
-        config = _shipping_config(tmp_path)
-        merged_dir = _make_ready_candidate(tmp_path, config)
-        (merged_dir.parent / "MERGE_COMPLETE").unlink()
-
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
-
-        run_shadow_eval.assert_not_called()
-        assert (merged_dir / "config.json").exists()
-        assert not config.candidate_live_dir.exists()
-        assert not (config.corrections_dir / ".retrain.lock").exists()
-
-
-class TestCandidateNameAlreadyLive:
-    def test_live_directory_refuses(self, tmp_path: Path) -> None:
-        config = _shipping_config(tmp_path)
-        merged_dir = _make_ready_candidate(tmp_path, config)
-        config.candidate_live_dir.mkdir()
-        original_yaml = config.llama_swap_config.read_text()
-
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
-
-        run_shadow_eval.assert_not_called()
-        assert config.llama_swap_config.read_text() == original_yaml
-        assert merged_dir.exists()
-        assert list(config.candidate_live_dir.iterdir()) == []
-        history = (config.corrections_dir / ".ship-history.jsonl").read_text()
-        record = json.loads(history)
-        assert record["shipped"] is False
-        assert "raise QONTINUI_VGA_CANDIDATE_VERSION" in record["reason"]
-
-
-class TestCandidateIsServed:
-    """The name must stand for this run's checkpoint in the llama-swap config."""
+        assert "cannot serve the candidate" in self._refusal(config)
 
     @pytest.mark.parametrize(
-        "model_path",
-        [
-            "/models/qontinui-grounding-v6-candidate-20260101T000000Z/merged",
-            "/models/qontinui-grounding-v5",
-            "/models/qontinui-grounding-v6",
-            f"{_RUN_MODEL_PATH}-old",
-        ],
-    )
-    def test_name_serving_another_model_refuses(
-        self, tmp_path: Path, model_path: str
-    ) -> None:
-        config = _shipping_config(tmp_path)
-        _make_ready_candidate(tmp_path, config)
-        _make_config_yaml(config.llama_swap_config, model_path=model_path)
-        original_yaml = config.llama_swap_config.read_text()
-
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
-
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, original_yaml)
-        assert (
-            f"serves {model_path}; it must serve {_RUN_MODEL_PATH}" in record["reason"]
-        )
-
-    def test_name_nobody_serves_refuses(self, tmp_path: Path) -> None:
-        config = _shipping_config(tmp_path)
-        _make_ready_candidate(tmp_path, config)
-        _make_config_yaml(config.llama_swap_config, key="other", alias="another")
-        original_yaml = config.llama_swap_config.read_text()
-
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
-
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, original_yaml)
-        assert "no qontinui-grounding-v6 entry" in record["reason"]
-        assert f"must serve {_RUN_MODEL_PATH}" in record["reason"]
-
-    @pytest.mark.parametrize(
-        ("old", "new", "clash"),
+        ("old", "new", "problem"),
         [
             # An alias that repeats the candidate's name.
-            ("- grounding-v5", "- qontinui-grounding-v6", "qontinui-grounding-v5"),
+            ("- grounding-v5", "- qontinui-grounding-v6", "the qontinui-grounding-v5"),
             # Entries named like an alias that shipping adds.
-            ("  qontinui-grounding-v5:", "  grounding-v6:", "grounding-v6"),
-            ("  qontinui-grounding-v5:", "  qontinui-grounding:", "qontinui-grounding"),
+            ("  qontinui-grounding-v1:", "  grounding-v6:", "the grounding-v6 entry"),
+            ("  qontinui-grounding-v1:", "  qontinui-grounding:", "clashes"),
+            # Nothing to copy.
+            ("  qontinui-grounding-v5:", "  other:", "no qontinui-grounding-v5 entry"),
+            ("--served-model-name qontinui-grounding-v5", "", "0 of --served-model"),
         ],
     )
-    def test_clash_with_another_entry_refuses(
-        self, tmp_path: Path, old: str, new: str, clash: str
+    def test_config_the_candidate_does_not_fit(
+        self, tmp_path: Path, old: str, new: str, problem: str
     ) -> None:
-        """llama-swap would not load the config, or would serve the other entry."""
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
         text = config.llama_swap_config.read_text()
         assert text.count(old) == 1
         config.llama_swap_config.write_text(text.replace(old, new))
 
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
+        assert problem in self._refusal(config)
 
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, text.replace(old, new))
-        assert f"the {clash} entry" in record["reason"]
+    @pytest.mark.parametrize(
+        ("server", "count"),
+        [
+            ("vllm serve /models/other --model ", 2),
+            ("python3 /opt/serve.py ", 0),
+            ("myvllm serve ", 0),
+            ("python3 /opt/serve.py --draft--model ", 0),
+        ],
+    )
+    def test_baseline_command_without_exactly_one_path(
+        self, tmp_path: Path, server: str, count: int
+    ) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        _make_config_yaml(config.llama_swap_config, server=server)
+
+        assert f"{count} of model path" in self._refusal(config)
+
+    def test_unfinished_checkpoint(self, tmp_path: Path) -> None:
+        """config.json is written before the weights, so it proves nothing."""
+        config = _shipping_config(tmp_path)
+        merged_dir = _make_ready_candidate(tmp_path, config)
+        (merged_dir.parent / "MERGE_COMPLETE").unlink()
+
+        with _fake_world(return_value=_passing_report()) as fake:
+            tick(config)
+
+        fake.reload.assert_not_called()
+        assert (merged_dir / "config.json").exists()
+        assert not config.candidate_live_dir.exists()
+        assert not _lock_file(config).exists()
+
+    def test_live_directory(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        merged_dir = _make_ready_candidate(tmp_path, config)
+        config.candidate_live_dir.mkdir()
+        original = config.llama_swap_config.read_bytes()
+
+        with _fake_world(return_value=_passing_report()) as fake:
+            tick(config)
+
+        fake.reload.assert_not_called()
+        assert config.llama_swap_config.read_bytes() == original
+        assert merged_dir.exists()
+        assert list(config.candidate_live_dir.iterdir()) == []
+        assert (
+            "raise QONTINUI_VGA_CANDIDATE_VERSION" in _last_decision(config)["reason"]
+        )
+
+
+class TestCandidateIsServed:
+    """The candidate is in the llama-swap config only while it is evaluated."""
+
+    def test_entry_during_the_evaluation(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        before = _models(config)
+        seen: list[Any] = []
+
+        def look(*_args: Any, **_kwargs: Any) -> Any:
+            seen.append(_models(config))
+            return DEFAULT
+
+        with _fake_world(
+            reload=look, wait=look, side_effect=look, return_value=_passing_report()
+        ) as fake:
+            tick(config)
+
+        reloaded, waited, evaluated, _shipped = seen
+        assert reloaded == waited == evaluated
+        candidate = evaluated.pop("qontinui-grounding-v6")
+        assert evaluated == before
+        baseline = before["qontinui-grounding-v5"]
+        assert "aliases" not in candidate
+        assert candidate["cmd"] == baseline["cmd"].replace(
+            "/models/qontinui-grounding-v5", _RUN_MODEL_PATH
+        ).replace("qontinui-grounding-v5", "qontinui-grounding-v6")
+        assert candidate["useModelName"] == "qontinui-grounding-v6"
+        for name in ("proxy", "checkEndpoint", "ttl"):
+            assert candidate[name] == baseline[name]
+        fake.wait.assert_called_once()
 
     @pytest.mark.parametrize("option", ["--model ", "--model="])
     def test_model_option_is_accepted_and_kept(
@@ -912,138 +887,534 @@ class TestCandidateIsServed:
 
         _tick_ready(config, return_value=_passing_report()).assert_called_once()
 
-        text = " ".join(config.llama_swap_config.read_text().split())
-        assert f"{server}/models/qontinui-grounding-v6 --served-model-name" in text
+        command = " ".join(_models(config)["qontinui-grounding-v6"]["cmd"].split())
+        assert command.startswith(
+            f"{server}/models/qontinui-grounding-v6 --served-model-name"
+        )
 
-    @pytest.mark.parametrize(
-        ("server", "served"),
-        [
-            (
-                "vllm serve /models/qontinui-grounding-v5 --model ",
-                f"/models/qontinui-grounding-v5 and {_RUN_MODEL_PATH}",
-            ),
-            ("python3 /opt/serve.py ", "no model path"),
-            ("vllm serve --model '", f"'{_RUN_MODEL_PATH}"),
-            ("myvllm serve ", "no model path"),
-            ("python3 /opt/serve.py --draft--model ", "no model path"),
-        ],
-    )
-    def test_command_without_exactly_one_path_refuses(
-        self, tmp_path: Path, server: str, served: str
+    @pytest.mark.parametrize("verdict", ["passed", "failed"])
+    def test_entry_a_person_added_is_replaced(
+        self, tmp_path: Path, verdict: str
     ) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        _make_config_yaml(config.llama_swap_config, server=server)
-        original_yaml = config.llama_swap_config.read_text()
+        _make_config_yaml(
+            config.llama_swap_config,
+            key="qontinui-grounding-v6",
+            alias="mine",
+            model_path="/models/something-else",
+        )
+        original = config.llama_swap_config.read_bytes()
+        report = _make_fake_shadow_report(verdict, {"a.exe": _PASSING_DOMAIN})
 
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
+        _tick_ready(config, return_value=report).assert_called_once()
 
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, original_yaml)
-        assert f"serves {served}; it must serve" in record["reason"]
-
-    def test_trailing_slash_on_the_path_is_accepted(self, tmp_path: Path) -> None:
-        config = _shipping_config(tmp_path)
-        _make_ready_candidate(tmp_path, config)
-        _make_config_yaml(config.llama_swap_config, model_path=f"{_RUN_MODEL_PATH}/")
-
-        _tick_ready(config, return_value=_passing_report()).assert_called_once()
-
-        text = " ".join(config.llama_swap_config.read_text().split())
-        assert "vllm serve /models/qontinui-grounding-v6 --served-model-name" in text
+        if verdict == "failed":
+            _assert_not_shipped(config, original)
+        else:
+            candidate = _models(config)["qontinui-grounding-v6"]
+            assert "/models/qontinui-grounding-v6" in candidate["cmd"].split()
+            assert candidate["aliases"] == ["grounding-v6", "qontinui-grounding"]
 
     def test_versioned_alias_is_taken_from_another_entry(self, tmp_path: Path) -> None:
         """llama-swap refuses to load a config with a duplicate alias."""
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
         text = config.llama_swap_config.read_text()
-        text = text.replace("- grounding-v6", "- something-else")
-        text = text.replace("- grounding-v5", "- grounding-v6")
-        config.llama_swap_config.write_text(text)
+        config.llama_swap_config.write_text(
+            text.replace("- grounding-v5", "- grounding-v6")
+        )
 
         _tick_ready(config, return_value=_passing_report()).assert_called_once()
 
-        import yaml  # type: ignore[import-not-found]
-
-        models = yaml.safe_load(config.llama_swap_config.read_text())["models"]
-        assert {name: entry["aliases"] for name, entry in models.items()} == {
+        assert {name: entry["aliases"] for name, entry in _models(config).items()} == {
             "qontinui-grounding-v1": ["grounding-v1"],
             "qontinui-grounding-v5": [],
-            "qontinui-grounding-v6": [
-                "something-else",
-                "grounding-v6",
-                "qontinui-grounding",
-            ],
+            "qontinui-grounding-v6": ["grounding-v6", "qontinui-grounding"],
         }
 
-    @pytest.mark.parametrize("text", ["models: [", "", "logLevel: info\n"])
-    def test_unreadable_config_refuses(self, tmp_path: Path, text: str) -> None:
+
+def _fail_once(error: Exception) -> list[Any]:
+    """A side effect that raises the first time."""
+    return [error, *[DEFAULT] * 5]
+
+
+class TestEvaluationThatDoesNotWork:
+    @pytest.mark.parametrize(
+        "world",
+        [
+            {"reload": _fail_once(RuntimeError("no docker"))},
+            {"wait": _fail_once(RuntimeError("not ready"))},
+            {"side_effect": _fail_once(RuntimeError("no answer"))},
+            {"database": _fail_once(OSError("no database"))},
+        ],
+        ids=["reload", "wait", "evaluation", "database"],
+    )
+    def test_config_is_restored_and_the_next_tick_ships(
+        self, tmp_path: Path, world: dict[str, Any]
+    ) -> None:
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
-        config.llama_swap_config.write_text(text)
+        original = config.llama_swap_config.read_bytes()
 
-        run_shadow_eval = _tick_ready(config, return_value=_passing_report())
+        with _fake_world(**world, return_value=_passing_report()):
+            tick(config)
+            _assert_restored(config, original)
+            assert _lock_file(config).exists()
+            assert not (config.corrections_dir / ".ship-history.jsonl").exists()
 
-        run_shadow_eval.assert_not_called()
-        record = _assert_not_shipped(config, text)
-        assert "does not serve this run" in record["reason"]
+            tick(config)
 
-    def test_failed_config_swap_moves_the_candidate_back(self, tmp_path: Path) -> None:
+        assert _last_decision(config)["shipped"] is True
+        assert not _lock_file(config).exists()
+
+    def test_two_failures_and_then_a_ship(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        error = RuntimeError("no answer")
+
+        with _fake_world(side_effect=[error, error, _passing_report()]):
+            for _ in range(3):
+                tick(config)
+
+        assert _last_decision(config)["shipped"] is True
+
+    def test_three_failures_end_the_run(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+
+        with _fake_world(side_effect=RuntimeError("database query failed")) as fake:
+            for _ in range(4):
+                tick(config)
+
+        assert fake.evaluate.call_count == 3
+        record = _assert_not_shipped(config, original)
+        assert "database query failed" in record["reason"]
+        assert "report" not in record
+
+    def test_edit_made_during_the_evaluation_is_kept(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        expected = {**yaml.safe_load(config.llama_swap_config.read_text()), "x": 1}
+        report = _make_fake_shadow_report("failed", {})
+
+        def edit(**_kwargs: Any) -> Any:
+            with config.llama_swap_config.open("a") as f:
+                f.write("x: 1\n")
+            return report
+
+        _tick_ready(config, side_effect=edit)
+
+        assert yaml.safe_load(config.llama_swap_config.read_text()) == expected
+        assert not _evaluation_file(config).exists()
+
+    def test_config_broken_during_the_evaluation(self, tmp_path: Path) -> None:
+        """Nothing is guessed: the daemon waits until a person has repaired it."""
         config = _shipping_config(tmp_path)
         merged_dir = _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
 
-        def break_config(**_kwargs: Any) -> MagicMock:
+        def break_config(**_kwargs: Any) -> Any:
             config.llama_swap_config.write_text("models: [")
             return _passing_report()
 
-        _tick_ready(config, side_effect=break_config)
+        with _fake_world(side_effect=break_config) as fake:
+            tick(config)
+            tick(config)
+            fake.evaluate.assert_called_once()
+            assert config.llama_swap_config.read_text() == "models: ["
+            assert (merged_dir / "config.json").exists()
+            assert not config.candidate_live_dir.exists()
 
-        record = _assert_not_shipped(config, "models: [")
-        assert record["reason"].startswith("config swap failed")
-        assert (merged_dir / "config.json").exists()
+            config.llama_swap_config.write_bytes(original)
+            fake.evaluate.side_effect = [_passing_report()]
+            tick(config)
 
-    def test_candidate_that_cannot_be_moved_back_is_named(self, tmp_path: Path) -> None:
+        assert _last_decision(config)["shipped"] is True
+
+    def test_failed_swap_moves_the_candidate_back(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
-        merged_dir = _make_ready_candidate(tmp_path, config)
-        live_dir = config.candidate_live_dir
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
 
-        def break_config(**_kwargs: Any) -> MagicMock:
-            config.llama_swap_config.write_text("models: [")
-            return _passing_report()
+        with patch.object(
+            daemon_mod, "_atomic_swap_llama_swap_config", side_effect=OSError("full")
+        ):
+            _tick_ready(config, return_value=_passing_report())
 
-        real_replace = os.replace
+        _assert_restored(config, original)
+        assert _lock_file(config).exists()
 
-        def refuse_undo(src: Any, dst: Any) -> None:
-            if Path(src) == live_dir:
-                raise OSError("disk trouble")
-            real_replace(src, dst)
+    def test_failed_restore_is_repeated(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        report = _make_fake_shadow_report("failed", {})
 
-        with patch.object(daemon_mod.os, "replace", side_effect=refuse_undo):
-            _tick_ready(config, side_effect=break_config)
+        broken = RuntimeError("no docker")
+        with _fake_world(
+            reload=[DEFAULT, broken, broken, DEFAULT], return_value=report
+        ) as fake:
+            tick(config)
+            assert _evaluation_file(config).exists()
+            tick(config)
+            assert _evaluation_file(config).exists()
+            tick(config)
 
-        record = _last_decision(config)
-        assert record["shipped"] is False
-        assert record["reason"].startswith("config swap failed")
-        assert f"candidate left at {live_dir}: disk trouble" in record["reason"]
-        assert (live_dir / "config.json").exists()
-        assert not merged_dir.exists()
+        fake.evaluate.assert_called_once()
+        _assert_not_shipped(config, original)
 
-    def test_failed_reload_is_recorded_as_shipped(self, tmp_path: Path) -> None:
-        """The config already names the candidate, so the next start serves it."""
+    def test_failed_reload_after_a_ship_is_repeated(self, tmp_path: Path) -> None:
+        """The config already names the candidate, so it has shipped."""
         config = _shipping_config(tmp_path)
         _make_ready_candidate(tmp_path, config)
 
-        _tick_ready(
-            config,
-            reload_error=RuntimeError("no docker"),
+        with _fake_world(
+            reload=[DEFAULT, RuntimeError("no docker"), DEFAULT],
             return_value=_passing_report(),
+        ) as fake:
+            tick(config)
+            record = _last_decision(config)
+            assert record["shipped"] is True
+            assert record["reason"] == "config swapped but reload failed: no docker"
+            tick(config)
+            tick(config)
+
+        assert fake.reload.call_count == 3
+        assert (config.candidate_live_dir / "config.json").exists()
+        assert (
+            "qontinui-grounding" in _models(config)["qontinui-grounding-v6"]["aliases"]
         )
 
+
+class _Killed(BaseException):
+    """The process ends here: nothing in the daemon may handle this."""
+
+
+class TestDaemonThatDied:
+    def _die(self, config: DaemonConfig, where: str) -> None:
+        """Tick, and stop at the call of ``where`` without any clean-up."""
+        with (
+            _fake_world(return_value=_passing_report()),
+            patch.object(daemon_mod, "_remove_evaluation"),
+            patch.object(daemon_mod, where, side_effect=_Killed),
+            pytest.raises(_Killed),
+        ):
+            tick(config)
+        assert _evaluation_file(config).exists()
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            "_reload_llama_swap",
+            "_wait_until_served",
+            "_evaluate_ship_gate",
+            # After the checkpoint moved to its live place.
+            "_atomic_swap_llama_swap_config",
+        ],
+    )
+    def test_evaluation_is_undone_and_repeated(
+        self, tmp_path: Path, where: str
+    ) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        self._die(config, where)
+        promoted = where == "_atomic_swap_llama_swap_config"
+        assert config.candidate_live_dir.exists() is promoted
+
+        config.auto_ship = False  # recovery does not depend on the flags
+        with _fake_world() as fake, patch.object(daemon_mod, "_tick"):
+            tick(config)
+        fake.reload.assert_called_once()
+        _assert_restored(config, original)
+
+        config.auto_ship = True
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+        assert _last_decision(config)["shipped"] is True
+
+    def test_ship_is_finished(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        calls: list[Any] = [DEFAULT, _Killed]
+        with (
+            _fake_world(reload=calls, return_value=_passing_report()),
+            pytest.raises(_Killed),
+        ):
+            tick(config)
+        shipped = config.llama_swap_config.read_bytes()
+
+        with _fake_world() as fake:
+            tick(config)
+
+        fake.reload.assert_called_once()
+        fake.evaluate.assert_not_called()
+        assert config.llama_swap_config.read_bytes() == shipped
+        assert (config.candidate_live_dir / "config.json").exists()
+        assert not _lock_file(config).exists()
+        assert not _evaluation_file(config).exists()
         record = _last_decision(config)
         assert record["shipped"] is True
-        assert record["swapped_to"] == "qontinui-grounding-v6"
-        assert record["reason"] == "config swapped but reload failed: no docker"
-        assert (config.candidate_live_dir / "config.json").exists()
+        assert record["alias_taken_from"] == "qontinui-grounding-v1"
+
+    def test_dying_every_time_ends_the_run(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        for _ in range(3):
+            self._die(config, "_wait_until_served")
+            with _fake_world(), patch.object(daemon_mod, "_tick"):
+                tick(config)
+
+        _tick_ready(config, return_value=_passing_report()).assert_not_called()
+
+        assert "3 attempts" in _assert_not_shipped(config, original)["reason"]
+
+
+def test_second_tick_waits_for_the_first(tmp_path: Path) -> None:
+    config = _shipping_config(tmp_path)
+    _make_ready_candidate(tmp_path, config)
+
+    def tick_again(**_kwargs: Any) -> Any:
+        before = config.llama_swap_config.read_bytes()
+        tick(config)
+        assert config.llama_swap_config.read_bytes() == before
+        return _passing_report()
+
+    with _fake_world(side_effect=tick_again) as fake:
+        tick(config)
+
+    fake.evaluate.assert_called_once()
+    assert _last_decision(config)["shipped"] is True
+
+
+class _LlamaSwap:
+    """Answers like llama-swap with one vLLM model behind it."""
+
+    def __init__(self) -> None:
+        self.listed = ["qontinui-grounding-v5", "qontinui-grounding-v6"]
+        self.root: str | None = _RUN_MODEL_PATH
+        self.completion: dict[str, Any] = {"choices": [{"message": {}}]}
+        self.load_status = 200
+        self.requests: list[str] = []
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                fake.requests.append(self.path)
+                status, body = 200, fake.completion
+                if self.path == "/v1/models":
+                    body = {"data": [{"id": name} for name in fake.listed]}
+                elif self.path == "/upstream/qontinui-grounding-v6/v1/models":
+                    status = fake.load_status
+                    body = {"data": [{"id": "x", "root": fake.root}]}
+                content = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+            def do_GET(self) -> None:
+                self._answer()
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self._answer()
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+@pytest.fixture
+def llama_swap() -> Iterator[_LlamaSwap]:
+    fake = _LlamaSwap()
+    thread = threading.Thread(target=fake.server.serve_forever, args=(0.01,))
+    thread.start()
+    yield fake
+    fake.server.shutdown()
+    thread.join()
+    fake.server.server_close()
+
+
+class TestWaitUntilServed:
+    def _wait(self, tmp_path: Path, llama_swap: _LlamaSwap) -> None:
+        config = _shipping_config(tmp_path)
+        config.api_base = f"http://127.0.0.1:{llama_swap.server.server_port}/v1"
+        evaluation, _ = daemon_mod._plan_evaluation(config, _run_dir(config) / "merged")
+        daemon_mod._wait_until_served(config, evaluation)
+
+    @pytest.mark.parametrize("root", [_RUN_MODEL_PATH, None])
+    def test_loads_and_asks_the_candidate(
+        self, tmp_path: Path, llama_swap: _LlamaSwap, root: str | None
+    ) -> None:
+        llama_swap.root = root
+
+        self._wait(tmp_path, llama_swap)
+
+        assert llama_swap.requests == [
+            "/v1/models",
+            "/upstream/qontinui-grounding-v6/v1/models",
+            "/v1/chat/completions",
+        ]
+
+    def test_waits_for_llama_swap_to_start(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        real = daemon_mod._request_json
+        answers = [ConnectionRefusedError("starting"), DEFAULT, DEFAULT, DEFAULT]
+        with (
+            patch.object(
+                daemon_mod, "_request_json", wraps=real, side_effect=answers
+            ) as request,
+            patch.object(daemon_mod.time, "sleep"),
+        ):
+            self._wait(tmp_path, llama_swap)
+        assert request.call_count == 4
+
+    def test_gives_up_when_llama_swap_does_not_start(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        with (
+            patch.object(daemon_mod, "_LLAMA_SWAP_START_SECONDS", 0),
+            patch.object(
+                daemon_mod, "_request_json", side_effect=ConnectionRefusedError("down")
+            ),
+            pytest.raises(RuntimeError, match="does not answer: down"),
+        ):
+            self._wait(tmp_path, llama_swap)
+
+    def test_config_of_another_container(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        llama_swap.listed = ["qontinui-grounding-v5"]
+
+        with pytest.raises(RuntimeError, match="may mount another file") as caught:
+            self._wait(tmp_path, llama_swap)
+        assert str(tmp_path / "config.yaml") in str(caught.value)
+
+    def test_another_checkpoint(self, tmp_path: Path, llama_swap: _LlamaSwap) -> None:
+        llama_swap.root = "/models/qontinui-grounding-v5"
+
+        with pytest.raises(RuntimeError, match="serves /models/qontinui-grounding-v5"):
+            self._wait(tmp_path, llama_swap)
+
+    def test_model_that_does_not_load(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        llama_swap.load_status = 502
+
+        with pytest.raises(OSError, match="502"):
+            self._wait(tmp_path, llama_swap)
+
+    def test_model_that_does_not_answer(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        llama_swap.completion = {"error": "out of memory"}
+
+        with pytest.raises(RuntimeError, match="out of memory"):
+            self._wait(tmp_path, llama_swap)
+
+
+class TestNewCorrections:
+    """A run starts only for corrections that the last one did not have."""
+
+    def _finish_run(self, config: DaemonConfig) -> None:
+        """Let the trainer end with a checkpoint, and the daemon notice."""
+        lock = daemon_mod._read_lockfile(config)
+        assert lock is not None
+        output_dir = Path(lock["output_dir"])
+        output_dir.mkdir(parents=True)
+        (output_dir / "MERGE_COMPLETE").touch()
+        _tick_ready(config)
+        assert not _lock_file(config).exists()
+
+    def test_same_corrections_start_no_second_run(self, tmp_path: Path) -> None:
+        corrections_dir = _seed_high_correction_count(tmp_path)
+        config = _make_config(tmp_path, auto_retrain=True)
+        assert _tick_idle(config) is not None
+        self._finish_run(config)
+
+        assert _tick_idle(config) is None
+
+        _add_corrections(corrections_dir, 199)
+        assert _tick_idle(config) is None
+        _add_corrections(corrections_dir, 1)
+        assert _tick_idle(config) is not None
+
+    def test_log_that_was_started_again(self, tmp_path: Path) -> None:
+        corrections_dir = _seed_high_correction_count(tmp_path)
+        config = _make_config(tmp_path, auto_retrain=True)
+        _tick_idle(config)
+        self._finish_run(config)
+
+        (corrections_dir / "corrections.jsonl").unlink()
+        assert _tick_idle(config) is None
+        _add_corrections(corrections_dir, 10)
+        assert _tick_idle(config) is None
+        _add_corrections(corrections_dir, 200)
+        assert _tick_idle(config) is not None
+
+    def test_crashed_trainer_is_tried_three_times(self, tmp_path: Path) -> None:
+        corrections_dir = _seed_high_correction_count(tmp_path)
+        config = _make_config(tmp_path, auto_retrain=True)
+        for _ in range(3):
+            assert _tick_idle(config) is not None
+            _tick_ready(config)
+            assert not _lock_file(config).exists()
+
+        assert _tick_idle(config) is None
+
+        _add_corrections(corrections_dir, 200)
+        assert _tick_idle(config) is not None
+
+    @pytest.mark.parametrize("how", ["flag", "no flag", "file"])
+    def test_private_corrections_do_not_count(self, tmp_path: Path, how: str) -> None:
+        corrections_dir = tmp_path / "corrections"
+        entry: dict[str, Any] = {"target_process": "a.exe"}
+        if how == "flag":
+            entry["private"] = True
+        elif how == "file":
+            entry |= {"private": False, "image_path": str(tmp_path / "a.png")}
+            (tmp_path / "a.png.private").touch()
+        _write_corrections(corrections_dir, [entry] * 200)
+
+        assert _tick_idle(_make_config(tmp_path, auto_retrain=True)) is None
+        # The exporter leaves them out by the same rule.
+        jsonl = corrections_dir / "corrections.jsonl"
+        assert list(_iter_entries(jsonl, include_private=False)) == []
+
+
+def test_split_holds_out_twice_what_the_gate_needs(tmp_path: Path) -> None:
+    """Run the real exporter on the corrections that start a run."""
+    png = tmp_path / "a.png"
+    Image.new("RGB", (100, 100)).save(png)
+    config = _make_config(tmp_path)
+    entries = [
+        {
+            "ts": "2026-04-21T00:00:00Z",
+            "state_machine_id": "abc",
+            "image_sha": f"sha{i}",
+            "image_path": str(png),
+            "prompt": f"button {i}",
+            "corrected_bbox": {"x": 0, "y": 0, "w": 10, "h": 10},
+            "target_process": "a.exe",
+            "private": False,
+        }
+        for i in range(200)
+    ]
+    _write_corrections(config.corrections_dir, entries)
+
+    daemon_mod._run_exporter_sync(config, tmp_path / "out")
+
+    rows = {
+        name: len((tmp_path / "out" / f"vlm_{name}.jsonl").read_text().splitlines())
+        for name in ("train", "val", "test")
+    }
+    assert sum(rows.values()) == 200
+    assert rows["test"] >= 40
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no zombies")
@@ -1158,7 +1529,9 @@ class TestRunDirectories:
         names = [self.OLDEST, self.OLDER, self.NEWEST]
         config = self._config_with_dirs(tmp_path, names)
         _make_config_yaml(
-            config.llama_swap_config, model_path=f"/models/{self.OLDEST}/merged"
+            config.llama_swap_config,
+            key="qontinui-grounding-v6",
+            model_path=f"/models/{self.OLDEST}/merged",
         )
 
         _tick_idle(config)
