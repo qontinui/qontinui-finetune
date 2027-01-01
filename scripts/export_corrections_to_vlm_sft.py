@@ -688,12 +688,15 @@ def export_corrections(
         json.dump(summary, f, indent=2, sort_keys=True)
 
     # Manifest: one record per redacted sample for downstream audit.
-    # Only emitted in centralized mode — nothing to audit locally.
+    # Only kept in centralized mode — nothing to audit locally.
     if centralized_export:
         with (output_dir / "manifest.jsonl").open("w", encoding="utf-8") as f:
             for record in manifest_records:
                 f.write(json.dumps(record, separators=(",", ":")))
                 f.write("\n")
+    else:
+        # One from an earlier export would vouch for the originals named now.
+        (output_dir / "manifest.jsonl").unlink(missing_ok=True)
 
     logger.info(
         "Exported %d samples (train=%d val=%d test=%d) across %d domains",

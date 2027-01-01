@@ -530,6 +530,28 @@ def test_export_drops_images_redacted_by_an_earlier_export(
     assert _region_is_blacked_out(image, (0, 0, 64, 48))
 
 
+def test_local_export_removes_an_earlier_redaction_manifest(tmp_path: Path) -> None:
+    from scripts import export_corrections_to_vlm_sft as exporter
+
+    img = tmp_path / "img.png"
+    _make_png(img)
+    jsonl = tmp_path / "corrections.jsonl"
+    _write_entry(jsonl, image_path=img, private=False)
+    manifest = tmp_path / "out" / "manifest.jsonl"
+    manifest.parent.mkdir()
+    manifest.write_text("{}\n", encoding="utf-8")
+
+    exporter.export_corrections(
+        corrections_jsonl=jsonl,
+        output_dir=tmp_path / "out",
+        include_private=False,
+        split=(1.0, 0.0, 0.0),
+        seed=42,
+    )
+
+    assert not manifest.exists()
+
+
 def test_local_only_skips_redaction(tmp_path: Path) -> None:
     """--local-only (default) path does not redact and emits no manifest."""
     from scripts import export_corrections_to_vlm_sft as exporter
