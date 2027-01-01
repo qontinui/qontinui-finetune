@@ -32,8 +32,8 @@ Activation knobs (env vars)
 
 ``QONTINUI_VGA_MODELS_DIR``
     Where merged models live (bind-mounted into llama-swap as ``/models``).
-    Default ``D:/qontinui-root/models`` on Windows, ``/data/models``
-    otherwise.
+    Default ``D:/qontinui-root/models`` on Windows,
+    ``/data/qontinui-root/models`` otherwise.
 
 ``QONTINUI_VGA_RETRAIN_PER_DOMAIN_BUDGET`` (int, default 200)
     A single ``target_process`` reaching this correction count triggers
@@ -874,16 +874,10 @@ def _atomic_swap_llama_swap_config(config: DaemonConfig, merged_dir: Path) -> No
 def _reload_llama_swap(config: DaemonConfig) -> str:
     """Force llama-swap to pick up the new config.
 
-    llama-swap v201 (as shipped in the current docker-compose) exposes:
-        - POST /unload  — unloads all running models
-        - GET  /running — lists live models
-        - (no /reload or /restart HTTP endpoint)
-
-    The daemon is NOT started with ``-watch-config``, so file changes
-    alone do not reload. A full container restart is the only reliable
-    way to pick up a new ``config.yaml``. This is heavy (~seconds of
-    downtime), but ships happen rarely and are expected to be gated by
-    the shadow-eval passing.
+    The image starts llama-swap without ``--watch-config``, so it does not
+    notice a changed file. The config is mounted as a single file and replaced
+    by a rename, so the container sees the new one only after a restart. That
+    is a few seconds of downtime, and happens only when a candidate ships.
 
     Returns a short description of the reload path taken, for logging.
     """

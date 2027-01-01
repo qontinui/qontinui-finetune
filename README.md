@@ -535,9 +535,8 @@ tail -20 datasets/vga-corrections/.ship-history.jsonl | jq -c \
 
 ### llama-swap reload mechanism
 
-llama-swap v201 (current deployment) exposes `POST /unload` and `GET /running`
-but no reload/restart HTTP endpoint, and the daemon is not started with
-`-watch-config`. The ship step therefore runs `docker restart` of the
+The image starts llama-swap without `--watch-config`, so it does not notice a
+changed config file. The ship step therefore runs `docker restart` of the
 llama-swap container to pick up the new config. This drops any loaded
 models (seconds of downtime), so the ship step is best run during low-usage
 windows. Ships are expected to be rare.

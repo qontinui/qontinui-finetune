@@ -20,13 +20,14 @@ import os
 import subprocess
 import sys
 import types
-from collections.abc import Sequence
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
+from qontinui_train.evaluation.shadow_eval import (
+    run_shadow_eval as real_run_shadow_eval,
+)
 
 from scripts import correction_loop_daemon as daemon_mod
 from scripts.correction_loop_daemon import (
@@ -45,34 +46,18 @@ def _run_dir(config: DaemonConfig) -> Path:
     return config.models_dir / f"qontinui-grounding-v6-candidate-{_RUN_TS}"
 
 
-def _run_shadow_eval_signature(
-    pg_url: str,
-    candidate_model: str,
-    baseline_model: str = "qontinui-grounding-v5",
-    api_base: str = "http://localhost:5800/v1",
-    target_process: str | None = None,
-    limit: int = 500,
-    since: datetime | None = None,
-    corrections_dir: Path | None = None,
-    *,
-    trained_on: Sequence[Path],
-    min_agreement: float = 95.0,
-    min_samples: int = 20,
-) -> Any:
-    """Copy of run_shadow_eval's signature, so the fake refuses a wrong call."""
-
-
 @contextlib.contextmanager
 def _inject_shadow_eval(return_value: Any = None, side_effect: Any = None):
     """Inject a fake qontinui_train.evaluation.shadow_eval into sys.modules.
 
     The real one needs a database and a running model. The daemon imports it
     lazily inside ``_trigger_ship`` so we can route around it at test time by
-    stocking sys.modules with a shim that provides run_shadow_eval.
+    stocking sys.modules with a shim that provides run_shadow_eval. The fake has
+    the real one's signature, so it refuses a wrong call.
     """
     mock_mod = types.ModuleType("qontinui_train.evaluation.shadow_eval")
     mock_mod.run_shadow_eval = create_autospec(  # type: ignore[attr-defined]
-        _run_shadow_eval_signature, return_value=return_value, side_effect=side_effect
+        real_run_shadow_eval, return_value=return_value, side_effect=side_effect
     )
 
     # Build the parent package chain so the import machinery resolves.
@@ -413,12 +398,19 @@ def _shipping_config(tmp_path: Path) -> DaemonConfig:
     return config
 
 
-def _tick_ready(config: DaemonConfig, **shadow_eval: Any) -> MagicMock:
+def _tick_ready(
+    config: DaemonConfig, *, reload_error: Exception | None = None, **shadow_eval: Any
+) -> MagicMock:
     """Tick once with a finished trainer. Returns the run_shadow_eval mock."""
     with (
         patch.object(daemon_mod, "_is_pid_alive", return_value=False),
         patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
-        patch.object(daemon_mod, "_reload_llama_swap", return_value="fake-reload"),
+        patch.object(
+            daemon_mod,
+            "_reload_llama_swap",
+            return_value="fake-reload",
+            side_effect=reload_error,
+        ),
         _inject_shadow_eval(**shadow_eval) as shadow_mod,
     ):
         tick(config)
@@ -426,14 +418,20 @@ def _tick_ready(config: DaemonConfig, **shadow_eval: Any) -> MagicMock:
     return run_shadow_eval
 
 
+def _last_decision(config: DaemonConfig) -> dict[str, Any]:
+    """Return the one decision in the ship history."""
+    history = (config.corrections_dir / ".ship-history.jsonl").read_text()
+    (line,) = history.splitlines()
+    record: dict[str, Any] = json.loads(line)
+    return record
+
+
 def _assert_not_shipped(config: DaemonConfig, original_yaml: str) -> dict[str, Any]:
     """Check nothing was swapped. Returns the one recorded decision."""
     assert config.llama_swap_config.read_text() == original_yaml
     assert not config.candidate_live_dir.exists()
     assert not (config.corrections_dir / ".retrain.lock").exists()
-    history = (config.corrections_dir / ".ship-history.jsonl").read_text()
-    (line,) = history.splitlines()
-    record: dict[str, Any] = json.loads(line)
+    record = _last_decision(config)
     assert record["shipped"] is False
     return record
 
@@ -926,6 +924,8 @@ class TestCandidateIsServed:
             ),
             ("python3 /opt/serve.py ", "no model path"),
             ("vllm serve --model '", f"'{_RUN_MODEL_PATH}"),
+            ("myvllm serve ", "no model path"),
+            ("python3 /opt/serve.py --draft--model ", "no model path"),
         ],
     )
     def test_command_without_exactly_one_path_refuses(
@@ -941,6 +941,16 @@ class TestCandidateIsServed:
         run_shadow_eval.assert_not_called()
         record = _assert_not_shipped(config, original_yaml)
         assert f"serves {served}; it must serve" in record["reason"]
+
+    def test_trailing_slash_on_the_path_is_accepted(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        _make_config_yaml(config.llama_swap_config, model_path=f"{_RUN_MODEL_PATH}/")
+
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+
+        text = " ".join(config.llama_swap_config.read_text().split())
+        assert "vllm serve /models/qontinui-grounding-v6 --served-model-name" in text
 
     def test_versioned_alias_is_taken_from_another_entry(self, tmp_path: Path) -> None:
         """llama-swap refuses to load a config with a duplicate alias."""
@@ -991,6 +1001,49 @@ class TestCandidateIsServed:
         record = _assert_not_shipped(config, "models: [")
         assert record["reason"].startswith("config swap failed")
         assert (merged_dir / "config.json").exists()
+
+    def test_candidate_that_cannot_be_moved_back_is_named(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        merged_dir = _make_ready_candidate(tmp_path, config)
+        live_dir = config.candidate_live_dir
+
+        def break_config(**_kwargs: Any) -> MagicMock:
+            config.llama_swap_config.write_text("models: [")
+            return _passing_report()
+
+        real_replace = os.replace
+
+        def refuse_undo(src: Any, dst: Any) -> None:
+            if Path(src) == live_dir:
+                raise OSError("disk trouble")
+            real_replace(src, dst)
+
+        with patch.object(daemon_mod.os, "replace", side_effect=refuse_undo):
+            _tick_ready(config, side_effect=break_config)
+
+        record = _last_decision(config)
+        assert record["shipped"] is False
+        assert record["reason"].startswith("config swap failed")
+        assert f"candidate left at {live_dir}: disk trouble" in record["reason"]
+        assert (live_dir / "config.json").exists()
+        assert not merged_dir.exists()
+
+    def test_failed_reload_is_recorded_as_shipped(self, tmp_path: Path) -> None:
+        """The config already names the candidate, so the next start serves it."""
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+
+        _tick_ready(
+            config,
+            reload_error=RuntimeError("no docker"),
+            return_value=_passing_report(),
+        )
+
+        record = _last_decision(config)
+        assert record["shipped"] is True
+        assert record["swapped_to"] == "qontinui-grounding-v6"
+        assert record["reason"] == "config swapped but reload failed: no docker"
+        assert (config.candidate_live_dir / "config.json").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no zombies")
