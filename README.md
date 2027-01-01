@@ -386,7 +386,7 @@ Based on qontinui's existing strategies:
 `python -m qontinui_finetune.correction_loop_daemon`) watches the VGA
 correction log, retrains the grounding model when the per-domain budget
 trips, runs shadow evaluation against the baseline, and atomically swaps
-the llama-swap config when the per-domain +5pp ship gate passes.
+the llama-swap config when the evaluation report says its gate passed.
 
 ### Running
 
@@ -405,7 +405,7 @@ are off by default — the daemon only logs intent until the flags are set.
 | `QONTINUI_VGA_RETRAIN_PER_DOMAIN_BUDGET` | `200` | Any one `target_process` at this count triggers retrain |
 | `QONTINUI_VGA_RETRAIN_AGGREGATE_BUDGET` | `500` | Total corrections across all domains triggering retrain |
 | `QONTINUI_VGA_AUTO_RETRAIN` | `false` | Set to `1`/`true` to spawn real trainer subprocesses |
-| `QONTINUI_VGA_AUTO_SHIP` | `false` | Set to `1`/`true` to run shadow-eval, enforce the ship gate, and swap config |
+| `QONTINUI_VGA_AUTO_SHIP` | `false` | Set to `1`/`true` to run shadow-eval and, if its gate passes, swap config |
 | `QONTINUI_VGA_TICK_SECONDS` | `300` | Tick interval in watch mode |
 | `QONTINUI_PG_URL` | – | Postgres URL for shadow-eval; required when `AUTO_SHIP=1` |
 | `QONTINUI_VGA_BASELINE_MODEL` | `qontinui-grounding-v5` | Model the candidate must beat |
@@ -428,11 +428,66 @@ The daemon is a simple 3-state machine keyed off `.retrain.lock`:
    daemon does NOT kill the trainer: the subprocess is spawned with
    `DETACHED_PROCESS` (Windows) / `start_new_session=True` (Unix).
 
-3. **ready** — lockfile present, PID dead. Daemon applies the
-   `patch_merged_for_vllm.py` compat patches to the merged checkpoint. If the
-   candidate looks healthy and `QONTINUI_VGA_AUTO_SHIP=1`, shadow-eval runs,
-   the strict per-domain gate is enforced, and on pass the config.yaml is
-   atomically rewritten + the llama-swap container restarted.
+3. **ready** — lockfile present, PID dead. The trainer writes `MERGE_COMPLETE`
+   in its output directory once the merged checkpoint is whole. Without it the
+   daemon clears the lock and ships nothing. With it, the daemon applies the
+   `patch_merged_for_vllm.py` compat patches to the merged checkpoint. If
+   `QONTINUI_VGA_AUTO_SHIP=1`, shadow-eval runs. If its gate passes, `merged/`
+   moves to `<models_dir>/<candidate-model>`, the config.yaml is atomically
+   rewritten and the llama-swap container restarted.
+
+### Run directories
+
+Each run trains in `<models_dir>/<candidate-model>-candidate-<timestamp>/`. The
+trainer resumes from any checkpoint in its output directory, so sharing one
+would carry over what an earlier run was trained on.
+
+Starting a run deletes earlier run directories of the same candidate model that
+contain `MERGE_COMPLETE`. It keeps the newest of them and any that the llama-swap
+config mentions, and deletes nothing when that config cannot be read. Directories
+of runs that never finished are left for you to delete.
+
+### A person has to serve the candidate
+
+Automatic shipping does not work unattended today. Shadow-eval asks llama-swap
+for the candidate by name, and the daemon does not add it there. Nothing is
+evaluated or shipped unless the llama-swap entry named `<candidate-model>`
+serves this run's checkpoint:
+
+```yaml
+cmd: >
+  /opt/venvs/vllm/bin/vllm serve /models/<run directory>/merged
+  --served-model-name <candidate-model>
+```
+
+The rest of the entry is as for the other grounding models. A command that names
+the path with `--model` is accepted too.
+
+The evaluation runs on the first tick after training ends, so add or update that
+entry while the run is still training, and restart llama-swap to load it. The
+lockfile's `output_dir` names the run directory. The daemon reads only the config
+file, so it cannot tell whether llama-swap has loaded it. Shipping points the
+entry at `/models/<candidate-model>` and gives it the `qontinui-grounding` alias.
+
+A candidate name can ship only once. While `<models_dir>/<candidate-model>`
+exists, the daemon neither retrains nor ships, and logs that
+`QONTINUI_VGA_CANDIDATE_VERSION` must be raised.
+
+### Ship gate
+
+`qontinui_train.evaluation.shadow_eval` owns the gate rule. The daemon ships
+only when the report's `overall_gate_pass` is true and applies no threshold of
+its own.
+
+The daemon gives the evaluation the correction log directory and the
+`vlm_train.jsonl` and `vlm_val.jsonl` the candidate was trained on, so that
+corrections the candidate has already seen do not count. It finds those files
+through `dataset_dir` in the lockfile. Keep that directory until the candidate
+has been evaluated: the candidate is not shipped if either file is missing or
+`vlm_train.jsonl` is empty.
+
+A candidate that could not be measured is not shipped either, for example when
+the database query fails or the candidate model does not answer.
 
 ### Lockfile
 
@@ -444,15 +499,12 @@ The daemon is a simple 3-state machine keyed off `.retrain.lock`:
 rm datasets/vga-corrections/.retrain.lock
 ```
 
-The daemon will re-evaluate the gate on the next tick. If a merged checkpoint
-is already present under `models_dir/<candidate-model>-candidate/merged/`,
-re-running the retrain will (by default) overwrite it — move it aside first
-if you want to preserve the run.
+The daemon will re-evaluate the gate on the next tick.
 
 ### Ship history
 
-Every ship decision — pass or block — appends one JSON line to
-`datasets/vga-corrections/.ship-history.jsonl`. Each record has:
+With `QONTINUI_VGA_AUTO_SHIP=1`, every ship decision — pass or block — appends
+one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has:
 
 ```json
 {
@@ -463,9 +515,16 @@ Every ship decision — pass or block — appends one JSON line to
   "blocking_domains": [],
   "reason": "reload-via:docker restart llama-swap-llama-swap-1",
   "eval_report_path": "datasets/vga-corrections/logs/shadow-eval-20260421T191020Z.json",
-  "report": { "candidate_model": "...", "per_domain_results": {...} }
+  "report": { "candidate_model": "...", "overall_gate_pass": true, "gate_verdict": "passed", "per_domain_results": {...} }
 }
 ```
+
+When the gate blocks, `reason` is `gate-blocked: failed` or
+`gate-blocked: not_enough_evidence`, and `blocking_domains` lists each domain
+that did not pass with its `delta_pp`, which is `null` when the domain had no
+corrected rows to score. Each domain's `gate_failures` in `report` says why.
+When the candidate could not be measured, `reason` says what went wrong and
+there is no `report`.
 
 Inspect with `jq`:
 
@@ -481,8 +540,7 @@ but no reload/restart HTTP endpoint, and the daemon is not started with
 `-watch-config`. The ship step therefore runs `docker restart` of the
 llama-swap container to pick up the new config. This drops any loaded
 models (seconds of downtime), so the ship step is best run during low-usage
-windows. Ships are expected to be rare (per plan §13, gated by +5pp on every
-per-domain split).
+windows. Ships are expected to be rare.
 
 ## License
 

@@ -4,8 +4,8 @@
 Plan §13 architectural call E: a long-running service, supervised by
 the qontinui supervisor, that watches the VGA correction log + PG
 metrics, decides when to retrain the grounding model, runs the shadow
-evaluation, and gates the llama-swap config swap on the per-domain
-regression check.
+evaluation, and swaps the llama-swap config only when the evaluation
+report says its gate passed.
 
 State machine
 -------------
@@ -21,9 +21,9 @@ lockfile at ``<corrections_dir>/.retrain.lock``:
 - ``ready``:     lockfile present, PID dead. Training finished. Apply
                  the post-merge vLLM compat patch. If the candidate
                  dir looks healthy AND ``QONTINUI_VGA_AUTO_SHIP=1``,
-                 run shadow-eval, enforce the per-domain +5pp gate,
-                 atomically swap the llama-swap config, and move the
-                 candidate into the live model path. Clear the lock.
+                 run shadow-eval. If its report passes, move the candidate
+                 into the live model path and atomically swap the
+                 llama-swap config. Clear the lock either way.
 
 Activation knobs (env vars)
 ---------------------------
@@ -87,8 +87,14 @@ Operational notes
 - The lockfile is a JSON blob keyed by PID + start time + output-dir.
   If the daemon crashes mid-retrain, the next daemon tick will see a
   live PID and keep waiting. If the PID is dead but the output dir is
-  incomplete (no ``config.json``), the lock is treated as a failed
+  incomplete (no ``MERGE_COMPLETE``), the lock is treated as a failed
   retrain and cleared.
+- Each run trains in its own directory under the models dir. Starting a run
+  removes the directories of earlier finished runs, except the newest one and
+  any the llama-swap config names.
+- The evaluation asks llama-swap for the candidate by name, and the daemon
+  does not add it there. Nothing ships unless a person has added an entry that
+  serves this run's checkpoint.
 - ``.ship-history.jsonl`` at the top of ``corrections_dir`` is an
   append-only log of every ship decision (pass or block). Use it to
   audit automatic deployments.
@@ -99,6 +105,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -127,8 +135,17 @@ _ENV_PG_URL = "QONTINUI_PG_URL"
 
 _LOCKFILE_NAME = ".retrain.lock"
 _SHIP_HISTORY_NAME = ".ship-history.jsonl"
+# finetune_grounding_lora.py writes this in its output dir as its last step.
+_MERGE_COMPLETE_NAME = "MERGE_COMPLETE"
 
-_SHIP_GATE_DELTA_PP = 5.0
+# Where llama-swap's container sees models_dir.
+_CONTAINER_MODELS_DIR = "/models"
+
+# The model path in a server command, as `vllm serve <path>` or `--model <path>`.
+# Group 1 is what comes before the path, group 2 the path.
+_MODEL_PATH_RE = re.compile(
+    r"((?<![^\s/])vllm\s+serve\s+(?!-)|(?<!\S)--model(?:=|\s+))(\S+)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -173,11 +190,16 @@ class DaemonConfig:
     def candidate_model_name(self) -> str:
         return f"qontinui-grounding-{self.candidate_version}"
 
-    @property
-    def candidate_output_dir(self) -> Path:
-        # Candidate stays in a *-candidate suffix until the ship step
-        # atomically renames it to the live path.
-        return self.models_dir / f"{self.candidate_model_name}-candidate"
+    def run_output_dir(self, run_timestamp: str) -> Path:
+        """Return the directory one training run writes to.
+
+        It is never shared: the trainer resumes from any checkpoint it finds
+        in its output directory, which would carry over what an earlier run
+        was trained on.
+        """
+        return (
+            self.models_dir / f"{self.candidate_model_name}-candidate-{run_timestamp}"
+        )
 
     @property
     def candidate_live_dir(self) -> Path:
@@ -334,6 +356,13 @@ def _is_pid_alive(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
     else:
+        # A trainer this process started stays a zombie until it is waited for,
+        # and a zombie still accepts signals.
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return False
+        except ChildProcessError:
+            pass  # started by another process
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -515,15 +544,53 @@ def _spawn_trainer_detached(
     return proc.pid
 
 
+def _remove_old_run_dirs(config: DaemonConfig) -> None:
+    """Delete this candidate's earlier finished runs except the newest.
+
+    Only real directories named exactly as ``run_output_dir`` names them, with
+    the trainer's completion marker, are considered: one without it may still
+    be training. A directory the llama-swap config mentions is kept, and
+    nothing is deleted when that config cannot be read or a lockfile exists.
+    """
+    if _lockfile_path(config).exists() or not config.models_dir.is_dir():
+        return
+    try:
+        _load_llama_swap_config(config)
+        served = config.llama_swap_config.read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - any unreadable config counts
+        logger.warning("keeping all earlier run directories: %s", exc)
+        return
+    name = re.compile(
+        re.escape(config.candidate_model_name) + r"-candidate-[0-9]{8}T[0-9]{6}Z"
+    )
+    finished = sorted(
+        path
+        for path in config.models_dir.iterdir()
+        if name.fullmatch(path.name)
+        and not path.is_symlink()
+        and (path / _MERGE_COMPLETE_NAME).exists()
+    )
+    for old in finished[:-1]:
+        if old.name in served:
+            continue
+        try:
+            shutil.rmtree(old)
+            logger.info("removed earlier run directory %s", old)
+        except OSError:
+            logger.exception("could not remove earlier run directory %s", old)
+
+
 def _trigger_retrain(config: DaemonConfig, decision: RetrainDecision) -> RetrainStatus:
     """Orchestrate an async v6 retrain. Returns immediately.
 
     Steps:
-        1. Refuse if another retrain is already in progress.
+        1. Refuse if the candidate's name has already shipped, or if another
+           retrain is already in progress.
         2. Run exporter synchronously.
-        3. Spawn trainer as DETACHED subprocess.
-        4. Write lockfile with PID + output_dir + log_path.
-        5. Return RetrainStatus.
+        3. Delete old run directories.
+        4. Spawn trainer as DETACHED subprocess.
+        5. Write lockfile with PID + output_dir + log_path.
+        6. Return RetrainStatus.
 
     Subsequent daemon ticks inspect the lockfile + PID liveness and, on
     death, apply post-merge compat patches and (optionally) ship.
@@ -537,6 +604,11 @@ def _trigger_retrain(config: DaemonConfig, decision: RetrainDecision) -> Retrain
             spawned=False,
             reason="auto_retrain disabled",
         )
+
+    if config.candidate_live_dir.exists():
+        reason = _name_is_used_up(config)
+        logger.warning("not retraining, the result could not ship: %s", reason)
+        return RetrainStatus(spawned=False, reason=reason)
 
     existing = _check_retrain_lock(config)
     if existing and existing.get("pid_alive"):
@@ -554,7 +626,7 @@ def _trigger_retrain(config: DaemonConfig, decision: RetrainDecision) -> Retrain
     ts = datetime.now(UTC)
     ts_str = ts.strftime("%Y%m%dT%H%M%SZ")
     dataset_dir = config.corrections_dir / f"vlm-sft-{ts_str}"
-    output_dir = config.candidate_output_dir
+    output_dir = config.run_output_dir(ts_str)
     log_path = config.corrections_dir / "logs" / f"retrain-{ts_str}.log"
 
     # 2. Run exporter.
@@ -568,7 +640,10 @@ def _trigger_retrain(config: DaemonConfig, decision: RetrainDecision) -> Retrain
             dataset_dir=dataset_dir,
         )
 
-    # 3. Spawn trainer detached.
+    # 3. Make room for the new checkpoints.
+    _remove_old_run_dirs(config)
+
+    # 4. Spawn trainer detached.
     try:
         pid = _spawn_trainer_detached(config, dataset_dir, output_dir, log_path)
     except Exception as exc:
@@ -581,7 +656,7 @@ def _trigger_retrain(config: DaemonConfig, decision: RetrainDecision) -> Retrain
             log_path=log_path,
         )
 
-    # 4. Write lockfile.
+    # 5. Write lockfile.
     _write_lockfile(
         config,
         {
@@ -645,203 +720,144 @@ class ShipStatus:
     timestamp: datetime | None = None
     swapped_from: str | None = None
     swapped_to: str | None = None
-    blocking_domains: list[tuple[str, float]] = field(default_factory=list)
+    blocking_domains: list[tuple[str, float | None]] = field(default_factory=list)
     reason: str | None = None
     eval_report_path: Path | None = None
 
 
-def _evaluate_ship_gate(report: Any) -> tuple[bool, list[tuple[str, float]]]:
-    """Enforce the plan §13 ship gate on a ShadowEvalReport.
+def _evaluate_ship_gate(
+    report: dict[str, Any],
+) -> tuple[bool, list[tuple[str, float | None]]]:
+    """Read the ship decision out of a shadow-eval report.
 
-    Returns (pass, blocking_domains). ``blocking_domains`` lists every
-    (domain, delta_pp) that failed the +5pp floor OR regressed.
+    ``report`` is ``ShadowEvalReport.to_dict()``. The evaluation owns the gate
+    rule, so the decision is its ``overall_gate_pass`` and nothing is
+    recomputed from the scores here. A report without that field does not pass.
 
-    ``report`` is duck-typed: either a ShadowEvalReport with
-    ``per_domain_results`` mapping to objects with ``delta_pp`` and
-    ``regression`` attrs, or a dict from ``to_dict()``.
+    Returns (pass, blocking_domains). ``blocking_domains`` lists
+    (domain, delta_pp) for every domain whose ``gate`` is not ``"passed"``.
+    ``delta_pp`` is ``None`` when the domain had no corrected rows to score.
     """
-    per_domain: dict[str, Any]
-    if hasattr(report, "per_domain_results"):
-        per_domain = report.per_domain_results
-    else:
-        per_domain = (report or {}).get("per_domain_results", {})
-
-    if not per_domain:
-        return False, []
-
-    blocking: list[tuple[str, float]] = []
-    for domain, r in per_domain.items():
-        if hasattr(r, "delta_pp"):
-            delta = float(r.delta_pp)
-            regression = bool(r.regression)
-        else:
-            delta = float(r.get("delta_pp", 0.0))
-            regression = bool(r.get("regression", False))
-        if regression or delta < _SHIP_GATE_DELTA_PP:
-            blocking.append((domain, delta))
-
-    return (len(blocking) == 0), blocking
+    blocking = [
+        (domain, result.get("delta_pp"))
+        for domain, result in report.get("per_domain_results", {}).items()
+        if result.get("gate") != "passed"
+    ]
+    return report.get("overall_gate_pass") is True, blocking
 
 
-def _atomic_swap_llama_swap_config(
-    config: DaemonConfig,
-) -> None:
-    """Atomically rewrite llama-swap config.yaml to ship the candidate.
+def _trained_on_files(dataset_dir: Path | None) -> list[Path]:
+    """Return the exported files the candidate was trained and validated on.
 
-    Mutations:
-        1. Uncomment the v6 block (if present as commented placeholder).
-        2. Ensure the ``qontinui-grounding`` bare alias is attached to
-           the candidate and removed from baseline.
-        3. Point candidate block's ``--model`` at the live candidate
-           path (``/models/qontinui-grounding-v6``).
-
-    Write-then-rename for atomicity: any reader always sees either the
-    old or the new full file, never a half-written YAML.
+    Raises ``ValueError`` when they are not all there. The evaluation must leave
+    out the corrections the candidate has already seen, and without these files
+    it would score the candidate on them. The exporter always writes both, and
+    an empty validation file is normal for a small export.
     """
+    if dataset_dir is None:
+        raise ValueError("lockfile has no dataset_dir")
+    train = dataset_dir / "vlm_train.jsonl"
+    val = dataset_dir / "vlm_val.jsonl"
+    for path in (train, val):
+        if not path.is_file():
+            raise ValueError(f"{path} is missing")
+    if train.stat().st_size == 0:
+        raise ValueError(f"{train} is empty")
+    return [train, val]
+
+
+def _name_is_used_up(config: DaemonConfig) -> str:
+    return (
+        f"{config.candidate_model_name} is already live at "
+        f"{config.candidate_live_dir}; raise {_ENV_CANDIDATE_VERSION}"
+    )
+
+
+def _load_llama_swap_config(config: DaemonConfig) -> dict[str, Any]:
+    """Parse the llama-swap config. Raises when it is not a config."""
     try:
         import yaml  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
-            "PyYAML required for config swap. Install with: pip install pyyaml"
+            "PyYAML required to read the llama-swap config. "
+            "Install with: pip install pyyaml"
         ) from exc
 
+    data = yaml.safe_load(config.llama_swap_config.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
+        raise ValueError(f"{config.llama_swap_config} has no models section")
+    return data
+
+
+def _shipped_aliases(config: DaemonConfig) -> list[str]:
+    """Return the llama-swap aliases that the shipped candidate holds."""
+    return [f"grounding-{config.candidate_version}", "qontinui-grounding"]
+
+
+def _find_candidate_entry(
+    config: DaemonConfig, data: dict[str, Any], merged_dir: Path
+) -> dict[str, Any]:
+    """Return the llama-swap entry that serves ``merged_dir`` as the candidate.
+
+    Raises ``ValueError`` unless the entry of the candidate's name has
+    ``merged_dir`` as the one model path in its command, and no other entry's
+    names stand in the way: no alias repeats the candidate's name, and no entry
+    is named like an alias that shipping gives the candidate.
+    """
+    name = config.candidate_model_name
+    relative = merged_dir.relative_to(config.models_dir).as_posix()
+    wanted = f"{_CONTAINER_MODELS_DIR}/{relative}"
+    models = data["models"]
+    if name not in models:
+        raise ValueError(
+            f"no {name} entry in {config.llama_swap_config}; one must serve {wanted}"
+        )
+    for key, entry in models.items():
+        if name in (entry.get("aliases") or []) or key in _shipped_aliases(config):
+            raise ValueError(
+                f"the {key} entry in {config.llama_swap_config} clashes with {name}"
+            )
+    paths = [
+        path.rstrip("/")
+        for _, path in _MODEL_PATH_RE.findall(str(models[name].get("cmd", "")))
+    ]
+    if paths != [wanted]:
+        raise ValueError(
+            f"the {name} entry in {config.llama_swap_config} serves "
+            f"{' and '.join(paths) or 'no model path'}; it must serve {wanted}"
+        )
+    found: dict[str, Any] = models[name]
+    return found
+
+
+def _atomic_swap_llama_swap_config(config: DaemonConfig, merged_dir: Path) -> None:
+    """Atomically rewrite llama-swap config.yaml to ship the candidate.
+
+    The entry that serves ``merged_dir`` is pointed at the live directory and
+    takes over ``qontinui-grounding`` and its own ``grounding-<version>`` from
+    whichever entries have them: llama-swap does not load a config in which two
+    entries share an alias. Comments in the file are lost.
+
+    Write-then-rename for atomicity: any reader always sees either the
+    old or the new full file, never a half-written YAML.
+    """
+    data = _load_llama_swap_config(config)
+    candidate = _find_candidate_entry(config, data, merged_dir)
+
+    import yaml  # type: ignore[import-not-found]
+
+    live_path = f"{_CONTAINER_MODELS_DIR}/{config.candidate_model_name}"
+    candidate["cmd"] = _MODEL_PATH_RE.sub(rf"\g<1>{live_path}", candidate["cmd"])
+
+    taken = _shipped_aliases(config)
+    for entry in data["models"].values():
+        aliases = entry.get("aliases") or []
+        if set(taken) & set(aliases):
+            entry["aliases"] = [a for a in aliases if a not in taken]
+    candidate["aliases"] = [*(candidate.get("aliases") or []), *taken]
+
     cfg_path = config.llama_swap_config
-    if not cfg_path.exists():
-        raise FileNotFoundError(f"llama-swap config not found at {cfg_path}")
-
-    raw = cfg_path.read_text(encoding="utf-8")
-
-    candidate_block_name = config.candidate_model_name
-    candidate_alias_versioned = f"grounding-{config.candidate_version}"
-
-    # First pass: parse the current YAML so we know if the candidate
-    # block already exists as real (not commented) content.
-    parsed = yaml.safe_load(raw) or {}
-    models = parsed.get("models", {})
-
-    if candidate_block_name in models:
-        # Candidate already in YAML; only need to swap the alias.
-        data = parsed
-        # Remove bare alias from baseline, add to candidate.
-        baseline_entry = data["models"].get(config.baseline_model, {})
-        baseline_aliases = list(baseline_entry.get("aliases", []))
-        baseline_aliases = [a for a in baseline_aliases if a != "qontinui-grounding"]
-        baseline_entry["aliases"] = baseline_aliases
-        data["models"][config.baseline_model] = baseline_entry
-
-        cand_entry = data["models"][candidate_block_name]
-        cand_aliases = list(cand_entry.get("aliases", []))
-        if "qontinui-grounding" not in cand_aliases:
-            cand_aliases.append("qontinui-grounding")
-        if candidate_alias_versioned not in cand_aliases:
-            cand_aliases.append(candidate_alias_versioned)
-        cand_entry["aliases"] = cand_aliases
-        data["models"][candidate_block_name] = cand_entry
-
-        new_text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-    else:
-        # Candidate block lives as a commented placeholder. Uncomment it,
-        # then re-parse to swap aliases cleanly. We use a line-oriented
-        # approach because PyYAML strips comments on round-trip.
-        lines = raw.splitlines(keepends=True)
-        out_lines: list[str] = []
-        in_placeholder = False
-        found_placeholder = False
-        for line in lines:
-            stripped_left = line.lstrip()
-            # Recognise the placeholder start: a commented `<name>:` line.
-            if not in_placeholder and stripped_left.startswith(
-                f"# {candidate_block_name}:"
-            ):
-                in_placeholder = True
-                found_placeholder = True
-            if in_placeholder:
-                # Continuation: any line that's indented-comment or blank.
-                # The placeholder ends when we hit a line that is NOT a
-                # comment AND is non-empty AND not inside the block.
-                bare = line.rstrip("\r\n")
-                if bare == "" or bare.lstrip().startswith("#"):
-                    # Uncomment: strip the leading `# ` or `#`.
-                    # Preserve indentation by keeping everything up to `#`.
-                    idx = line.find("#")
-                    if idx >= 0:
-                        prefix = line[:idx]
-                        rest = line[idx + 1 :]
-                        if rest.startswith(" "):
-                            rest = rest[1:]
-                        out_lines.append(prefix + rest)
-                    else:
-                        out_lines.append(line)
-                else:
-                    # Non-comment, non-blank line ⇒ placeholder block
-                    # finished. Emit this line verbatim.
-                    in_placeholder = False
-                    out_lines.append(line)
-            else:
-                out_lines.append(line)
-
-        new_text = "".join(out_lines)
-
-        if not found_placeholder:
-            logger.warning(
-                "no placeholder block for %s in config.yaml; appending a minimal entry",
-                candidate_block_name,
-            )
-            # Append a minimal entry so YAML re-parse lands it.
-            new_text = new_text.rstrip() + "\n\n"
-            new_text += (
-                f"  {candidate_block_name}:\n"
-                f"    cmd: >\n"
-                f"      python3 -m vllm.entrypoints.openai.api_server\n"
-                f"      --model /models/{candidate_block_name}\n"
-                f"      --served-model-name {candidate_block_name}\n"
-                f"      --host 127.0.0.1\n"
-                f"      --port ${{PORT}}\n"
-                f"      --dtype bfloat16\n"
-                f"      --max-model-len 8192\n"
-                f"      --trust-remote-code\n"
-                f'    proxy: "http://127.0.0.1:${{PORT}}"\n'
-                f"    checkEndpoint: /health\n"
-                f"    ttl: 300\n"
-                f"    aliases:\n"
-                f"      - {candidate_alias_versioned}\n"
-            )
-
-        # Re-parse and alias-swap on the uncommented text.
-        data = yaml.safe_load(new_text) or {}
-        if candidate_block_name not in data.get("models", {}):
-            raise RuntimeError(
-                f"after uncomment, {candidate_block_name} not parseable — "
-                f"manual intervention needed on {cfg_path}"
-            )
-
-        # Remove bare alias from baseline.
-        baseline_entry = data["models"].get(config.baseline_model, {})
-        baseline_aliases = [
-            a for a in baseline_entry.get("aliases", []) if a != "qontinui-grounding"
-        ]
-        baseline_entry["aliases"] = baseline_aliases
-        data["models"][config.baseline_model] = baseline_entry
-
-        # Add bare alias to candidate.
-        cand_entry = data["models"][candidate_block_name]
-        cand_aliases = list(cand_entry.get("aliases", []))
-        if "qontinui-grounding" not in cand_aliases:
-            cand_aliases.append("qontinui-grounding")
-        if candidate_alias_versioned not in cand_aliases:
-            cand_aliases.append(candidate_alias_versioned)
-        cand_entry["aliases"] = cand_aliases
-        data["models"][candidate_block_name] = cand_entry
-
-        # Dump canonical YAML — comments will be lost, but the swap is
-        # authoritative and the placeholder was already gone.
-        new_text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-
-    # Validate the YAML parses cleanly before committing.
-    try:
-        yaml.safe_load(new_text)
-    except yaml.YAMLError as exc:
-        raise RuntimeError(f"new config.yaml failed to parse: {exc}") from exc
+    new_text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
 
     # Atomic write-then-rename.
     new_path = cfg_path.with_name(cfg_path.name + ".new")
@@ -884,7 +900,7 @@ def _reload_llama_swap(config: DaemonConfig) -> str:
 
 
 def _append_ship_history(
-    config: DaemonConfig, status: ShipStatus, gate_report: Any
+    config: DaemonConfig, status: ShipStatus, gate_report: dict[str, Any] | None
 ) -> None:
     """Append a decision record to ``.ship-history.jsonl``."""
     history_path = config.corrections_dir / _SHIP_HISTORY_NAME
@@ -903,20 +919,51 @@ def _append_ship_history(
         ),
     }
     if gate_report is not None:
-        if hasattr(gate_report, "to_dict"):
-            record["report"] = gate_report.to_dict()
-        elif isinstance(gate_report, dict):
-            record["report"] = gate_report
+        record["report"] = gate_report
 
     with history_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, separators=(",", ":")))
         f.write("\n")
 
 
-def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
-    """Run shadow-eval + enforce gate + atomic swap llama-swap config.
+def _why_name_is_not_the_candidate(
+    config: DaemonConfig, merged_dir: Path
+) -> str | None:
+    """Say why asking for the candidate by name could reach another model.
 
-    Strict gate: every per-domain delta must be ≥ +5pp AND no regression.
+    Returns ``None`` when it cannot. The evaluation knows the candidate only by
+    its served name, so the llama-swap config must show that the name stands
+    for ``merged_dir``. Otherwise the scores say nothing about it.
+    """
+    if config.candidate_live_dir.exists():
+        return _name_is_used_up(config)
+    try:
+        _find_candidate_entry(config, _load_llama_swap_config(config), merged_dir)
+    except Exception as exc:  # noqa: BLE001 - any unreadable config is refused
+        return f"llama-swap does not serve this run's checkpoint: {exc}"
+    return None
+
+
+def _refuse_unmeasured_ship(config: DaemonConfig, reason: str) -> ShipStatus:
+    """Record that the candidate was not shipped because it was not measured."""
+    status = ShipStatus(
+        shipped=False,
+        timestamp=datetime.now(UTC),
+        swapped_from=config.baseline_model,
+        swapped_to=config.candidate_model_name,
+        reason=reason,
+    )
+    _append_ship_history(config, status, None)
+    return status
+
+
+def _trigger_ship(
+    config: DaemonConfig, candidate_dir: Path, dataset_dir: Path | None
+) -> ShipStatus:
+    """Run shadow-eval and, if its report passes, swap the llama-swap config.
+
+    ``dataset_dir`` holds the export the candidate was trained on. A candidate
+    that cannot be measured is not shipped, and the reason is recorded.
     """
     if not config.auto_ship:
         logger.info(
@@ -925,16 +972,27 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
         )
         return ShipStatus(shipped=False, reason="auto_ship disabled")
 
+    wrong_model = _why_name_is_not_the_candidate(config, candidate_dir)
+    if wrong_model:
+        logger.error("not evaluating the candidate: %s", wrong_model)
+        return _refuse_unmeasured_ship(config, wrong_model)
+
     if not config.pg_url:
         logger.error("QONTINUI_PG_URL not set; cannot run shadow-eval")
-        return ShipStatus(shipped=False, reason="QONTINUI_PG_URL missing")
+        return _refuse_unmeasured_ship(config, "QONTINUI_PG_URL missing")
+
+    try:
+        trained_on = _trained_on_files(dataset_dir)
+    except ValueError as exc:
+        logger.error("cannot tell what the candidate was trained on: %s", exc)
+        return _refuse_unmeasured_ship(config, f"training data unknown: {exc}")
 
     # 1. Run shadow eval.
     try:
         from qontinui_train.evaluation.shadow_eval import run_shadow_eval
     except ImportError as exc:
         logger.error("shadow_eval not importable: %s", exc)
-        return ShipStatus(shipped=False, reason=f"shadow_eval import: {exc}")
+        return _refuse_unmeasured_ship(config, f"shadow_eval import: {exc}")
 
     try:
         report = run_shadow_eval(
@@ -942,10 +1000,12 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
             candidate_model=config.candidate_model_name,
             baseline_model=config.baseline_model,
             api_base=config.api_base,
-        )
+            corrections_dir=config.corrections_dir,
+            trained_on=trained_on,
+        ).to_dict()
     except Exception as exc:
         logger.exception("shadow_eval run failed")
-        return ShipStatus(shipped=False, reason=f"shadow_eval failed: {exc}")
+        return _refuse_unmeasured_ship(config, f"shadow_eval failed: {exc}")
 
     # Persist the eval report for auditing.
     ts = datetime.now(UTC)
@@ -954,17 +1014,19 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
     eval_report_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         eval_report_path.write_text(
-            json.dumps(report.to_dict(), indent=2, sort_keys=True),
+            json.dumps(report, indent=2, sort_keys=True),
             encoding="utf-8",
         )
     except Exception:  # noqa: BLE001 — best-effort persist
         logger.exception("failed to persist eval report")
 
-    # 2. Enforce per-domain +5pp gate.
+    # 2. Obey the report's gate.
     passed, blocking = _evaluate_ship_gate(report)
     if not passed:
+        verdict = report.get("gate_verdict", "no gate_verdict in report")
         logger.warning(
-            "ship gate blocked: %d domain(s) failed +5pp floor or regressed: %s",
+            "ship gate blocked (%s): %d domain(s) did not pass: %s",
+            verdict,
             len(blocking),
             blocking,
         )
@@ -974,7 +1036,7 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
             swapped_from=config.baseline_model,
             swapped_to=config.candidate_model_name,
             blocking_domains=blocking,
-            reason="gate-blocked",
+            reason=f"gate-blocked: {verdict}",
             eval_report_path=eval_report_path,
         )
         _append_ship_history(config, status, report)
@@ -984,11 +1046,6 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
     # config swap so llama-swap sees the model at /models/<name>.
     try:
         live_dir = config.candidate_live_dir
-        if live_dir.exists():
-            # A prior shipped copy exists. Move it aside for manual cleanup.
-            backup = live_dir.with_name(live_dir.name + f".pre-{ts_str}")
-            os.replace(live_dir, backup)
-            logger.info("existing live dir moved to %s", backup)
         os.replace(candidate_dir, live_dir)
         logger.info("candidate promoted: %s -> %s", candidate_dir, live_dir)
     except OSError as exc:
@@ -1004,13 +1061,20 @@ def _trigger_ship(config: DaemonConfig, candidate_dir: Path) -> ShipStatus:
 
     # 4. Atomic swap of llama-swap config.yaml.
     try:
-        _atomic_swap_llama_swap_config(config)
+        _atomic_swap_llama_swap_config(config, candidate_dir)
     except Exception as exc:
         logger.exception("llama-swap config swap failed")
+        reason = f"config swap failed: {exc}"
+        # Left at the live path, the checkpoint would use up the name.
+        try:
+            os.replace(live_dir, candidate_dir)
+        except OSError as undo_exc:
+            logger.exception("could not move the candidate back")
+            reason += f"; candidate left at {live_dir}: {undo_exc}"
         status = ShipStatus(
             shipped=False,
             timestamp=ts,
-            reason=f"config swap failed: {exc}",
+            reason=reason,
             eval_report_path=eval_report_path,
         )
         _append_ship_history(config, status, report)
@@ -1132,13 +1196,12 @@ def tick(config: DaemonConfig) -> None:
     output_dir = Path(output_dir_str)
     merged_dir = output_dir / "merged"
 
-    # Has training finished successfully? We expect merged/config.json.
-    merged_ready = (merged_dir / "config.json").exists()
-    if not merged_ready:
-        # Trainer died without producing a merged checkpoint. Clear and
-        # let the gate re-trigger on the next tick (with fresh data).
+    # merged/config.json is written before the weights, so only the marker
+    # shows that the checkpoint is whole.
+    if not (output_dir / _MERGE_COMPLETE_NAME).exists():
+        # Clear and let the gate re-trigger on the next tick (with fresh data).
         logger.warning(
-            "trainer exited without merged checkpoint at %s; clearing lock",
+            "trainer exited without finishing the checkpoint at %s; clearing lock",
             merged_dir,
         )
         _clear_lockfile(config)
@@ -1155,7 +1218,9 @@ def tick(config: DaemonConfig) -> None:
         return
 
     # Ready to ship.
-    ship_status = _trigger_ship(config, merged_dir)
+    dataset_dir_str = lock.get("dataset_dir")
+    dataset_dir = Path(dataset_dir_str) if dataset_dir_str else None
+    ship_status = _trigger_ship(config, merged_dir, dataset_dir)
     _log_ship_status(ship_status)
     # Whether or not the ship succeeded, the training cycle is done.
     # A blocked ship is a signal to gather more corrections, not to

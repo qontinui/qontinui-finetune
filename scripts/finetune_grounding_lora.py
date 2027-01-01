@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 IGNORE_INDEX = -100
 
+# Written in the output directory as the last step, when merged/ is whole.
+MERGE_COMPLETE_NAME = "MERGE_COMPLETE"
+
 
 def _extract_image_path(content: list[dict[str, Any]]) -> str | None:
     """Return the local file path from the image part of a user message."""
@@ -348,6 +351,22 @@ def build_training_args(args: argparse.Namespace, output_dir: Path) -> Any:
     )
 
 
+def save_merged(merged_model: Any, processor: Any, output_dir: Path) -> Path:
+    """Save the merged model, then mark it complete. Returns its directory.
+
+    ``save_pretrained`` writes config.json before the weights, so a process
+    killed while saving leaves a directory that only looks finished. The marker
+    sits beside ``merged/``, where no model loader reads it.
+    """
+    merged_dir = output_dir / "merged"
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Saving merged (bf16) model to %s", merged_dir)
+    merged_model.save_pretrained(str(merged_dir))
+    processor.save_pretrained(str(merged_dir))
+    (output_dir / MERGE_COMPLETE_NAME).touch()
+    return merged_dir
+
+
 def run_training(args: argparse.Namespace) -> None:
     """Full training pipeline: load → LoRA → train → merge → save."""
     from transformers import Trainer
@@ -356,6 +375,8 @@ def run_training(args: argparse.Namespace) -> None:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # One left by an earlier run here would vouch for this run's checkpoint.
+    (output_dir / MERGE_COMPLETE_NAME).unlink(missing_ok=True)
 
     # ── Load model + processor ──────────────────────────────────────────────
     model, processor = load_model_and_processor(args.model)
@@ -440,11 +461,7 @@ def run_training(args: argparse.Namespace) -> None:
     peft_model = PeftModel.from_pretrained(full_base, str(adapter_dir))
     merged_model = peft_model.merge_and_unload()
 
-    merged_dir = output_dir / "merged"
-    merged_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("Saving merged (bf16) model to %s", merged_dir)
-    merged_model.save_pretrained(str(merged_dir))
-    processor.save_pretrained(str(merged_dir))
+    merged_dir = save_merged(merged_model, processor, output_dir)
 
     logger.info("Done. Merged model saved to: %s", merged_dir)
     print(f"\nTotal training time : {elapsed:.1f} s ({elapsed / 60:.1f} min)")
