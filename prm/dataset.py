@@ -26,8 +26,8 @@ Confidence of an action record
 Skipped records
 ---------------
 A record is skipped, and counted by reason in ``PRMDataset.skipped``, when it has
-no success label, no description or no target box, when the box centre is outside
-the screen, or when the action failed. A failed action is not a wrong point: its
+no success label, no image, no description or no target box, when the box centre
+is outside the screen, or when the action failed. A failed action is not a wrong point: its
 target was located, and the failure says nothing about where the element is.
 Records written before ``target_description`` existed cannot be used.
 
@@ -37,6 +37,12 @@ Each right point gets one wrong point: that of another example on the same image
 further than the RL reward's tolerance from every point on that image with the
 same description. That is what the RL reward calls wrong. An example with no such
 partner gets none.
+
+Held-out screens
+----------------
+``grounding.jsonl`` is the exporter's input before it is split, so its action
+records can show screens of the exporter's held-out splits. Judge a PRM trained on
+it on other screens than those.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ from qontinui_train.vlm_sample import element_description
 
 from qontinui_finetune.vlm_samples import (
     MALFORMED,
+    MISSING_IMAGE,
     POINT_TOLERANCE,
     format_point,
     load_samples,
@@ -90,7 +97,7 @@ OUTSIDE_SCREEN = "target outside the screen"
 class PRMExample:
     """One labeled example for PRM training.
 
-    ``point`` is on the 0-to-1 scale, not rounded. ``source`` is the action's
+    ``point`` is the RL reward's ground truth, on the 0-to-1 scale. ``source`` is the action's
     ``success_source``, or ``VLM_SOURCE``.
     """
 
@@ -113,7 +120,7 @@ def record_to_example(
     """Convert one GroundingRecord dict into a right point, or say why not.
 
     ``input_dir`` is used only to resolve the image path; when not provided,
-    the raw ``image_path`` from the record is kept as-is.
+    the raw ``image_path`` from the record is kept as-is and not looked up.
     """
     action = record.get("action")
     if not action:
@@ -130,6 +137,9 @@ def record_to_example(
     image_rel = record.get("image_path")
     if not image_rel:
         return NO_IMAGE
+    image_path = (input_dir / image_rel).resolve() if input_dir else None
+    if image_path and not image_path.is_file():
+        return MISSING_IMAGE
     description = action.get("target_description")
     if not description:
         return NO_DESCRIPTION
@@ -145,9 +155,10 @@ def record_to_example(
         return OUTSIDE_SCREEN
 
     return PRMExample(
-        image_path=str((input_dir / image_rel).resolve()) if input_dir else image_rel,
+        image_path=str(image_path or image_rel),
         description=description,
-        point=(x_c / width, y_c / height),
+        # Rounded like the exporter's answers, which the RL reward compares with.
+        point=(round(x_c / width, 2), round(y_c / height, 2)),
         label=LABEL_POS,
         confidence=confidence,
         source=source,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -94,8 +95,18 @@ def test_a_long_description_keeps_its_point_inside_the_cut(screen: Path) -> None
     assert point in seen[0]
 
 
+def test_a_vlm_file_alone_gives_both_labels(screen: Path, tmp_path: Path) -> None:
+    cancel = {"role": "button", "text": "Cancel", "bbox": [0, 0, 100, 50]}
+    record = _record() | {"elements": [SAVE, cancel]}
+    vlm = tmp_path / "vlm_train.jsonl"
+    samples = record_to_samples(record, tmp_path, random.Random(0))
+    vlm.write_text("\n".join(json.dumps(s) for s in samples))
+    ds = load_training_data(None, vlm)
+    assert [e.label for e in ds.examples] == [1.0, 1.0, -1.0, -1.0]
+
+
 def test_one_sided_data_raises_before_any_model_is_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    screen: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transformers = pytest.importorskip("transformers")
     monkeypatch.setattr(transformers, "AutoProcessor", None)

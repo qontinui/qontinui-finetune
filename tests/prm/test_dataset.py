@@ -232,6 +232,18 @@ def test_no_wrong_point_is_within_tolerance_of_the_same_description() -> None:
     assert [e.point[0] for e in wrong if e.description == "row"] == [0.5, 0.5]
 
 
+def test_a_point_the_reward_accepts_is_not_wrong() -> None:
+    """0.60 is 0.054 from the exact centre 0.546, but the reward's ground truth is
+    the exporter's 0.55."""
+    ds = PRMDataset.from_records(
+        [
+            _record(bbox=[546, 250, 0, 0]),
+            _record(description="Cancel", bbox=[600, 250, 0, 0]),
+        ]
+    )
+    assert [e.label for e in ds.examples] == [LABEL_POS] * 2
+
+
 def test_no_wrong_point_without_a_partner() -> None:
     ds = PRMDataset.from_records(
         [
@@ -249,16 +261,24 @@ def test_no_wrong_point_without_a_partner() -> None:
 
 
 def test_reads_rotated_files_and_logs_the_skip_counts(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    screen: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     (tmp_path / "grounding.jsonl").write_text(json.dumps(_record()) + "\n")
     (tmp_path / "grounding.1.jsonl").write_text(
-        json.dumps(_record("wsm", False)) + "\n" + json.dumps(_record()) + "\n"
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                _record("wsm", False),
+                _record(),
+                _record(image_path="images/gone.png"),
+            ]
+        )
     )
     with caplog.at_level(logging.INFO):
         ds = PRMDataset(tmp_path / "grounding.jsonl")
     assert len(ds) == 2
-    assert "failed action: 1" in caplog.text
+    assert [e.image_path for e in ds.examples] == [str(screen.resolve())] * 2
+    assert "failed action: 1, missing image: 1" in caplog.text
 
 
 def test_missing_grounding_file_raises(tmp_path: Path) -> None:

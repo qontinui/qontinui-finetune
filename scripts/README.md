@@ -218,6 +218,8 @@ python -m prm.train \
 ```
 
 - At least one of the two inputs is required. Do not pass a held-out split.
+- `grounding.jsonl` is not split, so its actions can show screens of the held-out
+  splits. Do not use those screens to judge a model trained on it.
 - An action record is used only if the action succeeded and the record has a
   `target_description` and a target box inside the screen. The log counts the
   skipped records by reason.
