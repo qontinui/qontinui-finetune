@@ -195,11 +195,12 @@ def test_the_text_scored_is_the_shared_format(
 def test_a_checkpoint_of_another_text_format_is_refused(
     fake_checkpoint: Path, monkeypatch: pytest.MonkeyPatch, stored: str | None
 ) -> None:
+    """Entered through the RL script, which is where an old checkpoint shows up."""
     import prm.model
-    from prm.infer import PRMInferencer
+    from scripts.finetune_grounding_rl import load_prm
 
     state = torch.load(fake_checkpoint, weights_only=False)
-    del state["text_format"]
+    state.pop("text_format", None)
     if stored is not None:
         state["text_format"] = stored
     torch.save(state, fake_checkpoint)
@@ -209,4 +210,4 @@ def test_a_checkpoint_of_another_text_format_is_refused(
 
     monkeypatch.setattr(prm.model, "GroundingPRM", no_backbone)
     with pytest.raises(ValueError, match="Retrain"):
-        PRMInferencer(fake_checkpoint, device="cpu")
+        load_prm(str(fake_checkpoint))
