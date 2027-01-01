@@ -425,7 +425,12 @@ def _shipping_config(tmp_path: Path) -> DaemonConfig:
 
 @contextlib.contextmanager
 def _fake_world(
-    *, reload: Any = None, wait: Any = None, database: Any = None, **shadow_eval: Any
+    *,
+    reload: Any = None,
+    wait: Any = None,
+    database: Any = None,
+    container: Any = None,
+    **shadow_eval: Any,
 ) -> Iterator[types.SimpleNamespace]:
     """Replace everything a ship reaches outside its files.
 
@@ -439,6 +444,7 @@ def _fake_world(
         ) as reload_mock,
         patch.object(daemon_mod, "_wait_until_served", side_effect=wait) as wait_mock,
         patch.object(daemon_mod, "_check_database", side_effect=database),
+        patch.object(daemon_mod, "_check_container", side_effect=container),
         _inject_shadow_eval(**shadow_eval) as shadow_mod,
     ):
         yield types.SimpleNamespace(
@@ -1082,10 +1088,90 @@ class TestEvaluationThatDoesNotWork:
             tick(config)
 
         assert fake.reload.call_count == 3
+        assert _last_decision(config) == record
+        assert not _evaluation_file(config).exists()
         assert (config.candidate_live_dir / "config.json").exists()
         assert (
             "qontinui-grounding" in _models(config)["qontinui-grounding-v6"]["aliases"]
         )
+
+    @pytest.mark.parametrize("what", ["database", "container"])
+    def test_candidate_waits_for_what_it_needs(self, tmp_path: Path, what: str) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+
+        with _fake_world(**{what: RuntimeError("down")}) as fake:
+            for _ in range(5):
+                tick(config)
+        fake.reload.assert_not_called()
+        _assert_restored(config, original)
+
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+        assert _last_decision(config)["shipped"] is True
+
+    @pytest.mark.parametrize("earlier_attempts", [0, 2])
+    def test_ship_that_could_not_be_recorded(
+        self, tmp_path: Path, earlier_attempts: int
+    ) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        lock = json.loads(_lock_file(config).read_text())
+        lock["evaluation_attempts"] = earlier_attempts
+        _lock_file(config).write_text(json.dumps(lock))
+
+        with patch.object(
+            daemon_mod, "_append_ship_history", side_effect=OSError("disk full")
+        ):
+            _tick_ready(config, return_value=_passing_report())
+        _tick_ready(config).assert_not_called()
+
+        assert _last_decision(config)["shipped"] is True
+        assert (config.candidate_live_dir / "config.json").exists()
+        assert not _evaluation_file(config).exists()
+
+    def test_entry_of_a_person_returns_beside_an_edit(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        _make_config_yaml(
+            config.llama_swap_config,
+            key="qontinui-grounding-v6",
+            alias="mine",
+            model_path="/models/something-else",
+        )
+        before = _models(config)
+
+        def edit(**_kwargs: Any) -> Any:
+            with config.llama_swap_config.open("a") as f:
+                f.write("x: 1\n")
+            return _make_fake_shadow_report("failed", {})
+
+        _tick_ready(config, side_effect=edit)
+
+        assert yaml.safe_load(config.llama_swap_config.read_text())["x"] == 1
+        assert _models(config) == before
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_permissions_and_symlink_are_kept(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        link = config.llama_swap_config
+        target = tmp_path / "real.yaml"
+        link.rename(target)
+        target.chmod(0o640)
+        link.symlink_to(target)
+        modes: list[int] = []
+
+        def look(**_kwargs: Any) -> Any:
+            for path in (target, _evaluation_file(config)):
+                modes.append(path.stat().st_mode & 0o777)
+            return _make_fake_shadow_report("failed", {})
+
+        _tick_ready(config, side_effect=look)
+
+        assert modes == [0o640, 0o600]
+        assert link.is_symlink()
+        assert target.stat().st_mode & 0o777 == 0o640
 
 
 class _Killed(BaseException):
@@ -1133,6 +1219,47 @@ class TestDaemonThatDied:
         config.auto_ship = True
         _tick_ready(config, return_value=_passing_report()).assert_called_once()
         assert _last_decision(config)["shipped"] is True
+
+    def test_way_back_is_saved_before_the_config_changes(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        real = daemon_mod._rename
+
+        def die_after_the_config(source: Path, target: Path) -> None:
+            real(source, target)
+            if target == config.llama_swap_config:
+                raise _Killed
+
+        with (
+            _fake_world(return_value=_passing_report()),
+            patch.object(daemon_mod, "_remove_evaluation"),
+            patch.object(daemon_mod, "_rename", side_effect=die_after_the_config),
+            pytest.raises(_Killed),
+        ):
+            tick(config)
+        assert config.llama_swap_config.read_bytes() != original
+
+        with _fake_world(), patch.object(daemon_mod, "_tick"):
+            tick(config)
+        _assert_restored(config, original)
+
+    def test_shipped_config_without_its_model_is_undone(self, tmp_path: Path) -> None:
+        """As after a power loss that kept one rename and lost the other."""
+        config = _shipping_config(tmp_path)
+        merged_dir = _make_ready_candidate(tmp_path, config)
+        original = config.llama_swap_config.read_bytes()
+        with (
+            _fake_world(reload=[DEFAULT, _Killed], return_value=_passing_report()),
+            pytest.raises(_Killed),
+        ):
+            tick(config)
+        config.candidate_live_dir.rename(merged_dir)
+        assert config.llama_swap_config.read_bytes() != original
+
+        with _fake_world(), patch.object(daemon_mod, "_tick"):
+            tick(config)
+        _assert_restored(config, original)
 
     def test_ship_is_finished(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
@@ -1260,6 +1387,18 @@ class TestWaitUntilServed:
             "/v1/chat/completions",
         ]
 
+    def test_loading_may_take_as_long_as_llama_swap_allows(
+        self, tmp_path: Path, llama_swap: _LlamaSwap
+    ) -> None:
+        real = daemon_mod._request_json
+        with patch.object(daemon_mod, "_request_json", wraps=real) as request:
+            self._wait(tmp_path, llama_swap)
+        # healthCheckTimeout is 900 in the config.
+        assert [call.kwargs["timeout"] for call in request.call_args_list[1:]] == [
+            960,
+            960,
+        ]
+
     def test_waits_for_llama_swap_to_start(
         self, tmp_path: Path, llama_swap: _LlamaSwap
     ) -> None:
@@ -1329,7 +1468,10 @@ def test_tick_ships_through_a_server_that_reads_the_config(
     asked: list[Any] = []
 
     def restart(command: list[str], **_kwargs: Any) -> Any:
-        assert command == ["docker", "restart", config.llama_swap_container]
+        assert command[0] == "docker" and command[2:] == [config.llama_swap_container]
+        if command[1] == "inspect":
+            return subprocess.CompletedProcess(command, 0, "[]", "")
+        assert command[1] == "restart"
         models = _models(config)
         llama_swap.listed = list(models)
         llama_swap.root = models["qontinui-grounding-v6"]["cmd"].split()[2]

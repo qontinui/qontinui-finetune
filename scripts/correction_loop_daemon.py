@@ -387,19 +387,44 @@ def _only_tick(config: DaemonConfig) -> Iterator[bool]:
         yield alone
 
 
-def _replace_file(path: Path, content: bytes) -> None:
-    """Write then rename, so a reader sees the old file or the new one."""
+def _rename(source: Path, target: Path) -> None:
+    """Rename, and return once the rename would survive a power loss."""
+    os.replace(source, target)
+    if sys.platform == "win32":
+        return  # Windows cannot sync a directory.
+    for directory in {source.parent, target.parent}:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _replace_file(path: Path, content: bytes, *, mode: int | None = None) -> None:
+    """Write then rename, so a reader sees the old file or the new one.
+
+    A file that exists keeps its permissions, and a symlink stays one. ``mode``
+    is for a file that does not exist yet.
+    """
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        mode = path.stat().st_mode
     new_path = path.with_name(path.name + ".new")
     with new_path.open("wb") as f:
+        if mode is not None:
+            new_path.chmod(mode)
         f.write(content)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(new_path, path)
+    _rename(new_path, path)
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    _replace_file(path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"))
+def _write_json(
+    path: Path, payload: dict[str, Any], *, mode: int | None = None
+) -> None:
+    content = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+    _replace_file(path, content, mode=mode)
 
 
 def _lockfile_path(config: DaemonConfig) -> Path:
@@ -1015,7 +1040,9 @@ def _with_evaluation_entry(
     return _dump_llama_swap_config(data)
 
 
-def _atomic_swap_llama_swap_config(config: DaemonConfig, merged_dir: Path) -> None:
+def _atomic_swap_llama_swap_config(
+    config: DaemonConfig, merged_dir: Path, evaluation: _Evaluation
+) -> None:
     """Atomically rewrite llama-swap config.yaml to ship the candidate.
 
     The entry that serves ``merged_dir`` is pointed at the live directory and
@@ -1045,7 +1072,10 @@ def _atomic_swap_llama_swap_config(config: DaemonConfig, merged_dir: Path) -> No
             entry["aliases"] = [a for a in aliases if a not in taken]
     candidate["aliases"] = [*(candidate.get("aliases") or []), *taken]
 
-    _replace_file(config.llama_swap_config, _dump_llama_swap_config(data))
+    content = _dump_llama_swap_config(data)
+    evaluation.shipped_sha256 = hashlib.sha256(content).hexdigest()
+    _save_evaluation(config, evaluation)
+    _replace_file(config.llama_swap_config, content)
 
 
 def _reload_llama_swap(config: DaemonConfig) -> str:
@@ -1069,6 +1099,14 @@ def _reload_llama_swap(config: DaemonConfig) -> str:
             f"stdout: {result.stdout}\nstderr: {result.stderr}"
         )
     return f"docker restart {config.llama_swap_container}"
+
+
+def _check_container(config: DaemonConfig) -> None:
+    """Raise when docker does not know the llama-swap container."""
+    cmd = ["docker", "inspect", config.llama_swap_container]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed: {result.stderr.strip()}")
 
 
 # ---------------------------------------------------------------------------
@@ -1095,10 +1133,17 @@ class _Evaluation:
     candidate_path: str
     live_dir: str
     live_path: str
+    # The config that ships the candidate, once that is about to be written.
+    shipped_sha256: str | None = None
 
 
 def _evaluation_path(config: DaemonConfig) -> Path:
     return config.corrections_dir / _EVALUATION_NAME
+
+
+def _save_evaluation(config: DaemonConfig, evaluation: _Evaluation) -> None:
+    # Only for its owner, since it holds a copy of the config.
+    _write_json(_evaluation_path(config), asdict(evaluation), mode=0o600)
 
 
 def _plan_evaluation(
@@ -1132,12 +1177,15 @@ def _remove_evaluation(config: DaemonConfig, evaluation: _Evaluation) -> None:
     candidate_dir = Path(evaluation.candidate_dir)
     live_dir = Path(evaluation.live_dir)
     if live_dir.exists() and not candidate_dir.exists():
-        os.replace(live_dir, candidate_dir)
+        _rename(live_dir, candidate_dir)
 
     path = Path(evaluation.config_path)
     original = evaluation.original_text.encode("utf-8")
     current = path.read_bytes()
-    if hashlib.sha256(current).hexdigest() == evaluation.evaluation_sha256:
+    if hashlib.sha256(current).hexdigest() in (
+        evaluation.evaluation_sha256,
+        evaluation.shipped_sha256,
+    ):
         _replace_file(path, original)
     elif current != original:
         logger.warning("%s was edited during the evaluation; keeping the edit", path)
@@ -1170,7 +1218,7 @@ def _recover_evaluation(config: DaemonConfig) -> bool:
         served = _model_paths(
             _load_llama_swap_config(config_path), evaluation.candidate_model
         )
-        # Without the directory, the entry is one that a person had added.
+        # Without the directory nothing has shipped, whatever the config says.
         if served != [evaluation.live_path] or not Path(evaluation.live_dir).exists():
             logger.warning("removing what an unfinished evaluation left behind")
             _remove_evaluation(config, evaluation)
@@ -1178,19 +1226,20 @@ def _recover_evaluation(config: DaemonConfig) -> bool:
 
         logger.warning("finishing an interrupted ship")
         reload_method = _reload_llama_swap(config)
-        original = _parse_llama_swap_config(config_path, evaluation.original_text)
-        _append_ship_history(
-            config,
-            ShipStatus(
-                shipped=True,
-                timestamp=datetime.now(UTC),
-                swapped_from=evaluation.baseline_model,
-                swapped_to=evaluation.candidate_model,
-                alias_taken_from=_shipping_alias_holder(original),
-                reason=f"interrupted ship finished; reload-via:{reload_method}",
-            ),
-            None,
-        )
+        if not _ship_is_recorded(config, evaluation.candidate_model):
+            original = _parse_llama_swap_config(config_path, evaluation.original_text)
+            _append_ship_history(
+                config,
+                ShipStatus(
+                    shipped=True,
+                    timestamp=datetime.now(UTC),
+                    swapped_from=evaluation.baseline_model,
+                    swapped_to=evaluation.candidate_model,
+                    alias_taken_from=_shipping_alias_holder(original),
+                    reason=f"interrupted ship finished; reload-via:{reload_method}",
+                ),
+                None,
+            )
         _clear_lockfile(config)
         path.unlink()
     except Exception:
@@ -1303,6 +1352,19 @@ def _refuse_unmeasured_ship(config: DaemonConfig, reason: str) -> ShipStatus:
     return status
 
 
+def _ship_is_recorded(config: DaemonConfig, candidate_model: str) -> bool:
+    """Return whether the newest record in the ship history is this ship."""
+    path = config.corrections_dir / _SHIP_HISTORY_NAME
+    if not path.exists():
+        return False
+    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        newest = json.loads(lines[-1])
+    except (IndexError, ValueError):  # empty, or cut off by a crash
+        return False
+    return bool(newest["shipped"]) and newest["swapped_to"] == candidate_model
+
+
 def _check_database(pg_url: str) -> None:
     """Raise when the database does not answer."""
     import psycopg  # type: ignore[import-not-found]
@@ -1367,6 +1429,15 @@ def _trigger_ship(
         logger.error("cannot add the candidate to the llama-swap config: %s", exc)
         return _refuse_unmeasured_ship(config, f"cannot serve the candidate: {exc}")
 
+    # Without these no evaluation can begin. The candidate waits for them, which
+    # costs production nothing, so it is not an attempt.
+    try:
+        _check_database(pg_url)
+        _check_container(config)
+    except Exception as exc:
+        logger.exception("the candidate waits: it cannot be evaluated now")
+        return ShipStatus(shipped=False, reason=str(exc), retry=True)
+
     attempt = _count_attempt(config)
     if attempt > _MAX_ATTEMPTS:
         reason = f"the daemon ended during the last of {_MAX_ATTEMPTS} attempts"
@@ -1385,7 +1456,6 @@ def _trigger_ship(
         return report
 
     try:
-        _check_database(pg_url)
         return _evaluate_and_ship(config, candidate_dir, evaluate)
     except Exception as exc:
         logger.exception("attempt %d of %d failed", attempt, _MAX_ATTEMPTS)
@@ -1405,7 +1475,7 @@ def _evaluate_and_ship(
     this raises because something did not work.
     """
     evaluation, content = _plan_evaluation(config, candidate_dir)
-    _write_json(_evaluation_path(config), asdict(evaluation))
+    _save_evaluation(config, evaluation)
     swapped = False
     try:
         _replace_file(config.llama_swap_config, content)
@@ -1437,8 +1507,8 @@ def _evaluate_and_ship(
             )
             # The directory moves first, so that llama-swap finds the model at
             # its live path.
-            os.replace(candidate_dir, config.candidate_live_dir)
-            _atomic_swap_llama_swap_config(config, candidate_dir)
+            _rename(candidate_dir, config.candidate_live_dir)
+            _atomic_swap_llama_swap_config(config, candidate_dir, evaluation)
             swapped = True
     finally:
         if not swapped:
@@ -1448,13 +1518,21 @@ def _evaluate_and_ship(
                 logger.exception("could not undo the evaluation; the next tick will")
 
     if passed:
+        # The candidate has shipped, so nothing may raise from here on. While the
+        # evaluation file exists, the next tick does what is missing.
+        reloaded = True
         try:
             status.reason = f"reload-via:{_reload_llama_swap(config)}"
-            _evaluation_path(config).unlink()
         except Exception as exc:
-            # The next tick finds the evaluation file and restarts llama-swap.
             logger.exception("llama-swap reload failed")
             status.reason = f"config swapped but reload failed: {exc}"
+            reloaded = False
+        try:
+            _append_ship_history(config, status, report)
+            if reloaded:
+                _evaluation_path(config).unlink()
+        except Exception:
+            logger.exception("could not record the ship")
     else:
         verdict = report.get("gate_verdict", "no gate_verdict in report")
         logger.warning(
@@ -1464,7 +1542,7 @@ def _evaluate_and_ship(
             blocking,
         )
         status.reason = f"gate-blocked: {verdict}"
-    _append_ship_history(config, status, report)
+        _append_ship_history(config, status, report)
     return status
 
 

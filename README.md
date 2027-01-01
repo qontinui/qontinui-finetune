@@ -478,16 +478,21 @@ running requests, and during the evaluation the two grounding models take turns
 with whatever else llama-swap serves. Ticks run around the clock, so switch on
 `QONTINUI_VGA_AUTO_SHIP` only where that is acceptable.
 
-An evaluation that could not be carried out, for example because the database or
-llama-swap did not answer, is tried three times, one tick apart. What waiting
+An evaluation that could not be carried out, for example because the candidate
+did not load, is tried three times, one tick apart. While the database does not
+answer or docker does not know the container, the candidate waits. What waiting
 cannot change is refused at once, before llama-swap is touched: missing training
 files, a config the candidate does not fit in, or a name that is in use. A
 candidate that fails the gate is not tried again.
 
 If the daemon is stopped during an evaluation, `.evaluation.json` stays behind and
 the next tick uses it to put things right, whatever the flags say. Do not delete
-it. If the log says that the clean-up failed, the config file probably needs
-repair by hand.
+it. Until that has worked, the daemon does nothing else and logs the error on
+every tick. The cause is a failing `docker restart` or a config that someone made
+unreadable.
+
+On Windows the checkpoint is renamed while the container has it mounted. Nobody
+has tried that yet, so watch the first ship there.
 
 A candidate name can ship only once. While `<models_dir>/<candidate-model>`
 exists, the daemon neither retrains nor ships, and logs that
