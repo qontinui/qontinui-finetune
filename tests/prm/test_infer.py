@@ -191,23 +191,20 @@ def test_the_text_scored_is_the_shared_format(
     assert call["max_length"] == MAX_TEXT_TOKENS
 
 
-@pytest.mark.parametrize("stored", [None, "some older format"])
 def test_a_checkpoint_of_another_text_format_is_refused(
-    fake_checkpoint: Path, monkeypatch: pytest.MonkeyPatch, stored: str | None
+    fake_checkpoint: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Entered through the RL script, which is where an old checkpoint shows up."""
     import prm.model
     from scripts.finetune_grounding_rl import load_prm
 
-    state = torch.load(fake_checkpoint, weights_only=False)
-    state.pop("text_format", None)
-    if stored is not None:
-        state["text_format"] = stored
-    torch.save(state, fake_checkpoint)
-
     def no_backbone(**_: Any) -> None:
         raise AssertionError("the backbone was loaded before the format check")
 
     monkeypatch.setattr(prm.model, "GroundingPRM", no_backbone)
-    with pytest.raises(ValueError, match="Retrain"):
-        load_prm(str(fake_checkpoint))
+    state = torch.load(fake_checkpoint, weights_only=False)
+    state.pop("text_format", None)
+    for stored in ({}, {"text_format": "some older format"}):
+        torch.save(state | stored, fake_checkpoint)
+        with pytest.raises(ValueError, match="Retrain"):
+            load_prm(str(fake_checkpoint))
