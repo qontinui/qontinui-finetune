@@ -11,12 +11,11 @@ and needs:
    the first stage. Passed via ``--sft-adapter`` (preferred) or ``--model``
    (raw HF id, useful only for smoke tests).
 2. A **trained PRM checkpoint** (``--prm-checkpoint``). Train one with
-   ``python -m prm.train --grounding-jsonl ...`` first. Without it the RL
-   step reduces to outcome-only reward, and a warning is logged.
-3. **WSM-stamped training data** (``--grounding-jsonl``) — the same
-   grounding.jsonl consumed by the PRM. RL rollouts need per-step rewards and
-   those come from the PRM, which in turn needs ``success_source="wsm"``
-   labels to be meaningful (see ``prm/dataset.py``).
+   ``python -m prm.train --vlm-jsonl <the --train-data file>`` first (see
+   ``prm/dataset.py`` for its data). Without it the RL step reduces to
+   outcome-only reward, and a warning is logged.
+3. **Training data** (``--train-data``) — the train split written by the
+   grounding exporters.
 
 Algorithmic notes (ClawGUI GiGPO, paper-described math only — we do not
 vendor their code)::
@@ -54,18 +53,23 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import math
-import re
 import warnings
 from pathlib import Path
 from typing import Any
 
-from qontinui_train.vlm_sample import (
-    element_description,
-    image_path_from_uri,
-    point_scale,
+from qontinui_train.vlm_sample import element_description
+
+from qontinui_finetune.vlm_samples import (
+    MALFORMED,
+    POINT_RE,
+    POINT_TOLERANCE,
+    SKIP_REASONS,
+    format_point,
+    load_samples,
+    parse_point,
+    read_sample,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,63 +108,6 @@ def _import_grpo() -> tuple[Any, Any]:
             "Upgrade with `pip install -U 'trl>=1.9'`."
         )
     return GRPOTrainer, GRPOConfig
-
-
-# ---------------------------------------------------------------------------
-# Ground-truth parsing
-# ---------------------------------------------------------------------------
-
-_POINT_RE = re.compile(r"<point>\s*([\d.]+)\s+([\d.]+)\s*</point>")
-
-
-def parse_point(text: str | None) -> tuple[float, float] | None:
-    """Extract ``(x, y)`` from ``<point>x y</point>``. Mirror of
-    ``qontinui_train.evaluation.grounding_eval.parse_point``."""
-    if not text:
-        return None
-    m = _POINT_RE.search(text)
-    if m:
-        return float(m.group(1)), float(m.group(2))
-    return None
-
-
-def _gt_point_from_sample(sample: dict[str, Any]) -> tuple[float, float] | None:
-    """Extract the ground-truth point from a VLM SFT sample record."""
-    for msg in sample.get("messages", []):
-        if msg.get("role") == "assistant":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                for part in content:
-                    if part.get("type") == "text":
-                        return parse_point(part.get("text", ""))
-            elif isinstance(content, str):
-                return parse_point(content)
-    return None
-
-
-def _prompt_text_from_sample(sample: dict[str, Any]) -> str:
-    for msg in sample.get("messages", []):
-        if msg.get("role") == "user":
-            content = msg.get("content", [])
-            if isinstance(content, list):
-                for part in content:
-                    if part.get("type") == "text":
-                        return str(part.get("text", ""))
-            elif isinstance(content, str):
-                return content
-    return ""
-
-
-def _image_path_from_sample(sample: dict[str, Any]) -> str | None:
-    for msg in sample.get("messages", []):
-        if msg.get("role") == "user":
-            content = msg.get("content", [])
-            if isinstance(content, list):
-                for part in content:
-                    if part.get("type") == "image":
-                        path: str = image_path_from_uri(str(part.get("image", "")))
-                        return path
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +156,7 @@ def parse_action_steps(completion: str) -> list[str]:
     (e.g. ``<action>click</action><point>…</point><action>type</action>…``),
     extend this parser rather than reworking the reward function.
     """
-    points = _POINT_RE.findall(completion or "")
+    points = POINT_RE.findall(completion or "")
     if not points:
         # No parseable structure — treat the whole completion as one "step"
         # so the PRM still scores it.
@@ -224,7 +171,7 @@ def _prm_step(step: str, scale: float) -> str:
     if scale == 1.0 or point is None:
         return step
     x, y = point
-    return f"<point>{x / scale:.2f} {y / scale:.2f}</point>"
+    return format_point(x / scale, y / scale)
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +379,7 @@ def load_prm(checkpoint: str | None) -> Any | None:
     if not checkpoint:
         logger.warning(
             "No --prm-checkpoint provided — RL will use outcome-only reward. "
-            "Train a PRM with `python -m prm.train --grounding-jsonl ...` "
+            "Train a PRM with `python -m prm.train --vlm-jsonl ...` "
             "and re-run with --prm-checkpoint <path> to enable GiGPO step "
             "rewards."
         )
@@ -442,7 +389,7 @@ def load_prm(checkpoint: str | None) -> Any | None:
     if not ckpt_path.exists():
         raise FileNotFoundError(
             f"PRM checkpoint not found: {ckpt_path}. Train one first with "
-            "`python -m prm.train --grounding-jsonl ... --output-dir ...` "
+            "`python -m prm.train --vlm-jsonl ... --output-dir ...` "
             "or pass an existing checkpoint path."
         )
 
@@ -454,27 +401,6 @@ def load_prm(checkpoint: str | None) -> Any | None:
 # ---------------------------------------------------------------------------
 # Training pipeline
 # ---------------------------------------------------------------------------
-
-
-def _load_samples(jsonl_path: Path) -> tuple[list[dict[str, Any]], int]:
-    """Return the samples in ``jsonl_path`` and the number of malformed lines."""
-    samples: list[dict[str, Any]] = []
-    malformed = 0
-    with open(jsonl_path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                sample = json.loads(line)
-            except json.JSONDecodeError:
-                malformed += 1
-                continue
-            if isinstance(sample, dict):
-                samples.append(sample)
-            else:
-                malformed += 1
-    return samples, malformed
 
 
 def build_dataset(samples: list[dict[str, Any]], malformed: int = 0) -> Any:
@@ -489,36 +415,22 @@ def build_dataset(samples: list[dict[str, Any]], malformed: int = 0) -> Any:
     from datasets import Dataset, Image
 
     rows: list[dict[str, Any]] = []
-    skipped = {
-        "malformed JSON": malformed,
-        "no instruction": 0,
-        "missing image": 0,
-        "no ground truth": 0,
-        "ground truth off scale": 0,
-    }
+    skipped = dict.fromkeys(SKIP_REASONS, 0)
+    skipped[MALFORMED] = malformed
     for sample in samples:
-        instruction = _prompt_text_from_sample(sample)
-        image_path = _image_path_from_sample(sample)
-        gt_point = _gt_point_from_sample(sample)
-        scale = point_scale(instruction)
-        if not instruction:
-            skipped["no instruction"] += 1
-        elif not image_path or not Path(image_path).is_file():
-            skipped["missing image"] += 1
-        elif gt_point is None:
-            skipped["no ground truth"] += 1
-        elif not all(0.0 <= value <= scale for value in gt_point):
-            skipped["ground truth off scale"] += 1
-        else:
-            rows.append(
-                {
-                    "prompt": [{"role": "user", "content": instruction}],
-                    "image": image_path,
-                    "gt_point": list(gt_point),
-                    "point_scale": scale,
-                    "instruction": instruction,
-                }
-            )
+        usable = read_sample(sample)
+        if isinstance(usable, str):
+            skipped[usable] += 1
+            continue
+        rows.append(
+            {
+                "prompt": [{"role": "user", "content": usable.instruction}],
+                "image": usable.image_path,
+                "gt_point": list(usable.point),
+                "point_scale": usable.scale,
+                "instruction": usable.instruction,
+            }
+        )
 
     summary = ", ".join(f"{reason}: {n}" for reason, n in skipped.items())
     logger.info("Built %d training rows (skipped: %s)", len(rows), summary)
@@ -577,7 +489,7 @@ def run_training(args: argparse.Namespace) -> None:
 
     # ── Load samples ─────────────────────────────────────────────────────
     logger.info("Loading RL training samples from %s", args.train_data)
-    train_dataset = build_dataset(*_load_samples(Path(args.train_data)))
+    train_dataset = build_dataset(*load_samples(Path(args.train_data)))
 
     # ── Model ────────────────────────────────────────────────────────────
     model, processor = load_policy_model(args)
@@ -702,7 +614,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tolerance",
         type=float,
-        default=0.05,
+        default=POINT_TOLERANCE,
         help="Outcome-reward tolerance, as a fraction of a screen side.",
     )
 

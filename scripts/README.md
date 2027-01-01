@@ -203,6 +203,29 @@ python inference.py \
   --show
 ```
 
+### 6. The process reward model (`prm`)
+**Purpose**: Train the step reward used by `finetune_grounding_rl.py`
+
+The model scores a point as the answer to "where is this element?". Give it the
+same train split as the RL script, and optionally the recorded actions:
+
+```bash
+# From the repository root
+python -m prm.train \
+  --vlm-jsonl dataset/vlm_sft/vlm_train.jsonl \
+  --grounding-jsonl dataset/grounding.jsonl \
+  --output-dir models/grounding-prm-v1
+```
+
+- At least one of the two inputs is required. Do not pass a held-out split.
+- An action record is used only if the action succeeded and the record has a
+  `target_description` and a target box inside the screen. The log counts the
+  skipped records by reason.
+- Wrong points are other elements on the same image, so training fails when no
+  image has two described elements.
+- **Retrain older checkpoints.** One trained before the model read element
+  descriptions is refused when it is loaded.
+
 ## Typical Workflow
 
 ### 1. Prepare Dataset

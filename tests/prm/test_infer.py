@@ -130,10 +130,10 @@ def test_inferencer_score_batch_returns_expected_shape(
     inf = PRMInferencer(fake_checkpoint, device="cpu")
 
     images = [object(), object(), object()]  # fake processor ignores contents
-    instructions = ["click the target", "type 'x'", "click the target"]
+    descriptions = ["Save button", "Cancel button", "Save button"]
     groundings = ["<point>0.5 0.5</point>"] * 3
 
-    scores = inf.score_batch(images, instructions, groundings)
+    scores = inf.score_batch(images, descriptions, groundings)
     assert isinstance(scores, list)
     assert len(scores) == 3
     assert all(isinstance(s, float) for s in scores)
@@ -143,7 +143,7 @@ def test_inferencer_score_one_returns_float(fake_checkpoint: Path) -> None:
     from prm.infer import PRMInferencer
 
     inf = PRMInferencer(fake_checkpoint, device="cpu")
-    score = inf.score_one(object(), "click", "<point>0.1 0.2</point>")
+    score = inf.score_one(object(), "Save button", "<point>0.1 0.2</point>")
     assert isinstance(score, float)
 
 
@@ -167,3 +167,46 @@ def test_inferencer_length_mismatch_raises(fake_checkpoint: Path) -> None:
     inf = PRMInferencer(fake_checkpoint, device="cpu")
     with pytest.raises(ValueError, match="equal length"):
         inf.score_batch([object()], ["a", "b"], ["<point>0 0</point>"])
+
+
+def test_the_text_scored_is_the_shared_format(
+    fake_checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prm.infer import PRMInferencer
+    from prm.text import MAX_TEXT_TOKENS, prm_text
+
+    calls: list[dict[str, Any]] = []
+    inf = PRMInferencer(fake_checkpoint, device="cpu")
+    processor = inf.processor
+
+    def record_call(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return processor(**kwargs)
+
+    monkeypatch.setattr(inf, "processor", record_call)
+    inf.score_one(object(), "Save button", "<point>0.10 0.20</point>")
+
+    [call] = calls
+    assert call["text"] == [prm_text("Save button", "<point>0.10 0.20</point>")]
+    assert call["max_length"] == MAX_TEXT_TOKENS
+
+
+@pytest.mark.parametrize("stored", [None, "some older format"])
+def test_a_checkpoint_of_another_text_format_is_refused(
+    fake_checkpoint: Path, monkeypatch: pytest.MonkeyPatch, stored: str | None
+) -> None:
+    import prm.model
+    from prm.infer import PRMInferencer
+
+    state = torch.load(fake_checkpoint, weights_only=False)
+    del state["text_format"]
+    if stored is not None:
+        state["text_format"] = stored
+    torch.save(state, fake_checkpoint)
+
+    def no_backbone(**_: Any) -> None:
+        raise AssertionError("the backbone was loaded before the format check")
+
+    monkeypatch.setattr(prm.model, "GroundingPRM", no_backbone)
+    with pytest.raises(ValueError, match="Retrain"):
+        PRMInferencer(fake_checkpoint, device="cpu")

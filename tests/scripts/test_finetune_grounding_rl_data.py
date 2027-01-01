@@ -14,13 +14,10 @@ import pytest
 from PIL import Image
 from qontinui_train.vlm_sample import image_path_from_uri
 
+from qontinui_finetune.vlm_samples import load_samples
 from scripts import finetune_grounding_rl as rl
 from scripts.finetune_grounding_lora import _extract_image_path
-from scripts.finetune_grounding_rl import (
-    _load_samples,
-    build_dataset,
-    make_reward_fn,
-)
+from scripts.finetune_grounding_rl import build_dataset, make_reward_fn
 
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
@@ -234,7 +231,7 @@ def test_unusable_samples_are_counted_and_skipped(
     train.write_text("\n".join(lines), encoding="utf-8")
 
     with caplog.at_level(logging.INFO):
-        ds = build_dataset(*_load_samples(train))
+        ds = build_dataset(*load_samples(train))
 
     assert len(ds) == 1
     assert (

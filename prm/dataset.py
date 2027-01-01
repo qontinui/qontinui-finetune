@@ -1,41 +1,63 @@
-"""``PRMDataset`` — read grounding.jsonl → PRM training examples.
+"""``PRMDataset`` — right and wrong points for described elements.
 
-The PRM is supervised by the ``success_source`` field on each
-:class:`GroundingRecord.action`. See ``qontinui-train/.../grounding_record.py``
-for the canonical schema.
+The PRM learns whether a point is where a described element is. Its text must be
+the text the GRPO reward scores (``scripts/finetune_grounding_rl.py``), so every
+example carries an element description and never a made-up one.
 
-Label policy
+Right points come from two sources:
+
+- **Action records** (``grounding.jsonl``, see
+  ``qontinui_train/export/grounding_record.py``). The description is
+  ``action.target_description`` and the point is the centre of
+  ``action.target_bbox``.
+- **VLM samples** (the exporter's train split, the file the RL script takes as
+  ``--train-data``). The description is ``element_description(prompt)`` and the
+  point is the sample's answer.
+
+Confidence of an action record
+------------------------------
+- ``success_source == "wsm"``         → 1.0; a missing ``success`` is a pass
+- ``success_source == "pixel_diff"``  → 1.0
+- ``success_source == "record_flag"`` → 0.5: a user-side flag is a weaker signal
+  than an observation
+
+``train.py`` uses the confidence as a per-example weight. A VLM sample has 1.0.
+
+Skipped records
+---------------
+A record is skipped, and counted by reason in ``PRMDataset.skipped``, when it has
+no success label, no description or no target box, when the box centre is outside
+the screen, or when the action failed. A failed action is not a wrong point: its
+target was located, and the failure says nothing about where the element is.
+Records written before ``target_description`` existed cannot be used.
+
+Wrong points
 ------------
-- ``success_source == "wsm"``        → label=+1  (confidence 1.0)
-- ``success_source == "pixel_diff"`` → label from ``action.success``:
-      True → +1, False → -1  (confidence 1.0)
-- ``success_source == "record_flag"``→ label from ``action.success``
-      (True → +1, False → -1)  but **confidence=0.5**, reflecting the
-      weaker signal of a user-side flag vs verified observation
-- ``success_source is None``         → **skip** (no reliable label)
-
-The confidence factor is exposed on :class:`PRMExample` and consumed by the
-loss in ``train.py`` as a per-example weight.
-
-Static records (no ``action`` at all) are also skipped — they carry no success
-signal and are handled by the SFT stage.
-
-Data-quality dependency
------------------------
-PRM quality depends on WSM (Workflow Success Monitor) wiring producing clean
-``success_source="wsm"`` labels. As of Phase 3a this wiring is still being
-built; until then the dataset will be dominated by ``pixel_diff`` and
-``record_flag`` examples, and the RL polish that consumes this PRM should be
-treated as a smoke-test rather than a real win.
+Each right point gets one wrong point: that of another example on the same image,
+further than the RL reward's tolerance from every point on that image with the
+same description. That is what the RL reward calls wrong. An example with no such
+partner gets none.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-from dataclasses import dataclass
+import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from qontinui_train.vlm_sample import element_description
+
+from qontinui_finetune.vlm_samples import (
+    MALFORMED,
+    POINT_TOLERANCE,
+    format_point,
+    load_samples,
+    read_sample,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,145 +69,139 @@ LABEL_NEG: float = -1.0
 CONFIDENCE_HIGH: float = 1.0
 CONFIDENCE_LOW: float = 0.5
 
+_CONFIDENCE_BY_SOURCE = {
+    "wsm": CONFIDENCE_HIGH,
+    "pixel_diff": CONFIDENCE_HIGH,
+    "record_flag": CONFIDENCE_LOW,
+}
 
-@dataclass
+VLM_SOURCE = "vlm_sample"
+
+NO_ACTION = "no action"
+NO_SUCCESS_LABEL = "no success label"
+FAILED_ACTION = "failed action"
+NO_IMAGE = "no image"
+NO_DESCRIPTION = "no description"
+NO_TARGET_BOX = "no target box"
+OUTSIDE_SCREEN = "target outside the screen"
+
+
+@dataclass(frozen=True)
 class PRMExample:
     """One labeled example for PRM training.
 
-    The ``image_path`` is kept as a string (relative or absolute) so callers
-    can resolve it against the grounding.jsonl parent directory.
+    ``point`` is on the 0-to-1 scale, not rounded. ``source`` is the action's
+    ``success_source``, or ``VLM_SOURCE``.
     """
 
     image_path: str
-    instruction: str
-    predicted_grounding: str
+    description: str
+    point: tuple[float, float]
     label: float
     confidence: float
-    success_source: str
+    source: str
 
-
-def _instruction_from_action(action: dict[str, Any]) -> str:
-    """Build a natural-language instruction string from a dynamic action.
-
-    Examples::
-
-        {"type": "click"}                      → "click the target"
-        {"type": "type", "typed_text": "foo"}  → "type 'foo'"
-        {"type": "scroll"}                     → "scroll"
-    """
-    atype = action.get("type", "act")
-    if atype == "type":
-        text = action.get("typed_text") or ""
-        return f"type '{text}'" if text else "type the text"
-    if atype == "click":
-        return "click the target"
-    return str(atype)
-
-
-def _grounding_from_action(
-    action: dict[str, Any],
-    viewport_width: int,
-    viewport_height: int,
-) -> str:
-    """Serialise the action target into the same ``<point>x y</point>`` format
-    that the SFT model emits (see ``grounding_to_vlm.record_to_samples``).
-
-    When ``target_bbox`` is missing, fall back to a centered point ``0.50 0.50``
-    so the example still trains something (the label is driven by
-    ``success_source``, not by this string). Callers that want stricter
-    filtering can inspect ``PRMExample.predicted_grounding``.
-    """
-    bbox = action.get("target_bbox")
-    if not bbox or len(bbox) < 4 or viewport_width <= 0 or viewport_height <= 0:
-        return "<point>0.50 0.50</point>"
-    x, y, w, h = bbox[:4]
-    x_c = (x + w / 2) / viewport_width
-    y_c = (y + h / 2) / viewport_height
-    x_c = max(0.0, min(1.0, x_c))
-    y_c = max(0.0, min(1.0, y_c))
-    return f"<point>{x_c:.2f} {y_c:.2f}</point>"
-
-
-def _label_and_confidence(
-    success_source: str,
-    success_flag: bool | None,
-) -> tuple[float, float] | None:
-    """Derive (label, confidence) from ``success_source`` + ``action.success``.
-
-    Returns ``None`` when the record should be skipped.
-    """
-    if success_source == "wsm":
-        # WSM is the trusted label: polarity comes from success flag if
-        # present, else default positive (a WSM-stamped record without a
-        # success flag is considered a pass).
-        label = LABEL_POS if success_flag is not False else LABEL_NEG
-        return label, CONFIDENCE_HIGH
-
-    if success_source == "pixel_diff":
-        label = LABEL_POS if success_flag else LABEL_NEG
-        return label, CONFIDENCE_HIGH
-
-    if success_source == "record_flag":
-        # User-side flag: downweight per spec.
-        label = LABEL_POS if success_flag else LABEL_NEG
-        return label, CONFIDENCE_LOW
-
-    # Unknown / None → caller should skip.
-    return None
+    @property
+    def predicted_grounding(self) -> str:
+        return format_point(*self.point)
 
 
 def record_to_example(
     record: dict[str, Any],
     input_dir: Path | None = None,
-) -> PRMExample | None:
-    """Convert one GroundingRecord dict into a PRMExample, or ``None``.
+) -> PRMExample | str:
+    """Convert one GroundingRecord dict into a right point, or say why not.
 
     ``input_dir`` is used only to resolve the image path; when not provided,
     the raw ``image_path`` from the record is kept as-is.
     """
     action = record.get("action")
     if not action:
-        return None  # Static records: no success signal.
+        return NO_ACTION
 
-    success_source = action.get("success_source")
-    if not success_source:
-        return None  # Spec: skip records with success_source=None.
+    source = action.get("success_source")
+    confidence = _CONFIDENCE_BY_SOURCE.get(source)
+    success = action.get("success")
+    if confidence is None or (success is None and source != "wsm"):
+        return NO_SUCCESS_LABEL
+    if success is False:
+        return FAILED_ACTION
 
-    label_conf = _label_and_confidence(success_source, action.get("success"))
-    if label_conf is None:
-        return None
-
-    label, confidence = label_conf
-
-    image_rel = record.get("image_path", "")
+    image_rel = record.get("image_path")
     if not image_rel:
-        return None
-    image_path = str((input_dir / image_rel).resolve()) if input_dir else image_rel
+        return NO_IMAGE
+    description = action.get("target_description")
+    if not description:
+        return NO_DESCRIPTION
+    bbox = action.get("target_bbox")
+    if not bbox or len(bbox) < 4:
+        return NO_TARGET_BOX
 
-    instruction = _instruction_from_action(action)
-    grounding = _grounding_from_action(
-        action,
-        record.get("viewport_width", 1),
-        record.get("viewport_height", 1),
-    )
+    x, y, w, h = bbox[:4]
+    x_c, y_c = x + w / 2, y + h / 2
+    width = record.get("viewport_width") or 0
+    height = record.get("viewport_height") or 0
+    if width <= 0 or height <= 0 or not (0 <= x_c <= width and 0 <= y_c <= height):
+        return OUTSIDE_SCREEN
 
     return PRMExample(
-        image_path=image_path,
-        instruction=instruction,
-        predicted_grounding=grounding,
-        label=label,
+        image_path=str((input_dir / image_rel).resolve()) if input_dir else image_rel,
+        description=description,
+        point=(x_c / width, y_c / height),
+        label=LABEL_POS,
         confidence=confidence,
-        success_source=success_source,
+        source=source,
     )
+
+
+def sample_to_example(sample: dict[str, Any]) -> PRMExample | str:
+    """Convert one VLM SFT sample into a right point, or say why not."""
+    usable = read_sample(sample)
+    if isinstance(usable, str):
+        return usable
+    description = element_description(usable.instruction)
+    if not description:
+        return NO_DESCRIPTION
+    x, y = usable.point
+    return PRMExample(
+        image_path=str(Path(usable.image_path).resolve()),
+        description=description,
+        point=(x / usable.scale, y / usable.scale),
+        label=LABEL_POS,
+        confidence=CONFIDENCE_HIGH,
+        source=VLM_SOURCE,
+    )
+
+
+def wrong_points(right: list[PRMExample]) -> list[PRMExample]:
+    """Return one wrong point for each example in ``right`` that has one.
+
+    The candidates are tried in list order, starting after the example itself, so
+    the result is the same on every run and examples get different partners.
+    """
+    by_image: dict[str, list[PRMExample]] = defaultdict(list)
+    for example in right:
+        by_image[example.image_path].append(example)
+
+    wrong: list[PRMExample] = []
+    for group in by_image.values():
+        for i, example in enumerate(group):
+            answers = [e.point for e in group if e.description == example.description]
+            for other in group[i + 1 :] + group[:i]:
+                # The PRM sees the rounded point, so that is the one compared.
+                point = (round(other.point[0], 2), round(other.point[1], 2))
+                if all(math.dist(point, a) > POINT_TOLERANCE for a in answers):
+                    wrong.append(replace(example, point=point, label=LABEL_NEG))
+                    break
+    return wrong
 
 
 class PRMDataset:
-    """Reads grounding.jsonl (+ rotated siblings) and yields PRMExamples.
+    """Reads action records and VLM samples and yields PRMExamples.
 
     Implements the ``torch.utils.data.Dataset`` protocol (``__len__`` /
     ``__getitem__``) without inheriting from it — that keeps the module
-    importable when torch is not installed (useful for unit tests of the
-    label-policy logic).
+    importable when torch is not installed.
 
     Parameters
     ----------
@@ -195,59 +211,81 @@ class PRMDataset:
     input_dir:
         Optional override for the directory used to resolve relative image
         paths. Defaults to ``grounding_jsonl.parent``.
+    vlm_jsonl:
+        Path to the exporter's train split. Do not pass a held-out split.
     """
 
     def __init__(
         self,
-        grounding_jsonl: Path,
+        grounding_jsonl: Path | None = None,
         input_dir: Path | None = None,
+        vlm_jsonl: Path | None = None,
     ) -> None:
-        self.grounding_jsonl = Path(grounding_jsonl)
-        self.input_dir = Path(input_dir) if input_dir else self.grounding_jsonl.parent
-        self.examples: list[PRMExample] = []
+        records: list[dict[str, Any]] = []
+        samples: list[dict[str, Any]] = []
+        malformed = 0
+        if grounding_jsonl is not None:
+            grounding_jsonl = Path(grounding_jsonl)
+            input_dir = Path(input_dir) if input_dir else grounding_jsonl.parent
+            rotated = sorted(grounding_jsonl.parent.glob("grounding.*.jsonl"))
+            paths = [p for p in [grounding_jsonl, *rotated] if p.exists()]
+            if not paths:
+                raise FileNotFoundError(f"No grounding records at {grounding_jsonl}")
+            for path in paths:
+                loaded, bad = load_samples(path)
+                records += loaded
+                malformed += bad
+        if vlm_jsonl is not None:
+            samples, bad = load_samples(Path(vlm_jsonl))
+            malformed += bad
+        self._fill(records, input_dir, samples, malformed)
 
-        counts_by_source: dict[str, int] = {}
-        skipped = 0
-        total = 0
+    @classmethod
+    def from_records(
+        cls,
+        records: list[dict[str, Any]],
+        input_dir: Path | None = None,
+        vlm_samples: list[dict[str, Any]] | None = None,
+    ) -> PRMDataset:
+        """Build a ``PRMDataset`` from in-memory record and sample dicts."""
+        ds = cls.__new__(cls)
+        ds._fill(records, input_dir, vlm_samples or [], malformed=0)
+        return ds
 
-        jsonl_paths = [self.grounding_jsonl]
-        jsonl_paths.extend(
-            sorted(self.grounding_jsonl.parent.glob("grounding.*.jsonl"))
-        )
-
-        for path in jsonl_paths:
-            if not path.exists():
-                continue
-            with open(path, encoding="utf-8") as fh:
-                for lineno, line in enumerate(fh, start=1):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    total += 1
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        logger.warning(
-                            "%s:%d – invalid JSON: %s", path.name, lineno, exc
-                        )
-                        skipped += 1
-                        continue
-                    ex = record_to_example(rec, input_dir=self.input_dir)
-                    if ex is None:
-                        skipped += 1
-                        continue
-                    self.examples.append(ex)
-                    counts_by_source[ex.success_source] = (
-                        counts_by_source.get(ex.success_source, 0) + 1
-                    )
-
+    def _fill(
+        self,
+        records: list[dict[str, Any]],
+        input_dir: Path | None,
+        samples: list[dict[str, Any]],
+        malformed: int,
+    ) -> None:
+        self.skipped: Counter[str] = Counter()
+        if malformed:
+            self.skipped[MALFORMED] = malformed
+        right = self._keep(record_to_example(r, input_dir) for r in records)
+        right += self._keep(sample_to_example(s) for s in samples)
+        wrong = wrong_points(right)
+        self.examples: list[PRMExample] = right + wrong
         logger.info(
-            "PRMDataset: loaded %d examples from %d records (%d skipped). By source: %s",
-            len(self.examples),
-            total,
-            skipped,
-            counts_by_source,
+            "PRMDataset: %d right points %s, %d wrong points (skipped: %s)",
+            len(right),
+            dict(Counter(e.source for e in right)),
+            len(wrong),
+            self.skip_summary(),
         )
+
+    def _keep(self, results: Iterable[PRMExample | str]) -> list[PRMExample]:
+        """Return the examples, and count the skip reasons."""
+        examples: list[PRMExample] = []
+        for result in results:
+            if isinstance(result, str):
+                self.skipped[result] += 1
+            else:
+                examples.append(result)
+        return examples
+
+    def skip_summary(self) -> str:
+        return ", ".join(f"{r}: {n}" for r, n in self.skipped.items()) or "none"
 
     # Dataset protocol -------------------------------------------------
 
@@ -256,23 +294,3 @@ class PRMDataset:
 
     def __getitem__(self, idx: int) -> PRMExample:
         return self.examples[idx]
-
-    @classmethod
-    def from_records(
-        cls,
-        records: list[dict[str, Any]],
-        input_dir: Path | None = None,
-    ) -> PRMDataset:
-        """Build a ``PRMDataset`` from an in-memory list of record dicts.
-
-        Mainly useful for unit tests that don't want to touch disk.
-        """
-        ds = cls.__new__(cls)
-        ds.grounding_jsonl = Path("<memory>")
-        ds.input_dir = Path(input_dir) if input_dir else Path(".")
-        ds.examples = []
-        for rec in records:
-            ex = record_to_example(rec, input_dir=input_dir)
-            if ex is not None:
-                ds.examples.append(ex)
-        return ds

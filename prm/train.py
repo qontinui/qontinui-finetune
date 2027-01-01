@@ -3,14 +3,19 @@
 Usage::
 
     python -m prm.train \\
+        --vlm-jsonl dataset/vlm_sft/vlm_train.jsonl \\
         --grounding-jsonl dataset/grounding.jsonl \\
         --output-dir models/grounding-prm-v1 \\
         --epochs 3 --lr 1e-4 --batch-size 16
 
+``--vlm-jsonl`` is the RL script's ``--train-data`` file. Either input alone is
+enough, but action records rarely give wrong points, so training on them alone
+usually raises (see ``dataset.py``).
+
 Uses HuggingFace ``Trainer`` with a custom ``compute_loss`` that weights each
-example by ``PRMExample.confidence`` (see ``dataset.py`` for the label
-policy). The trained head + backbone identifier are saved to
-``<output-dir>/prm_checkpoint.pt`` for consumption by :class:`PRMInferencer`.
+example by ``PRMExample.confidence``. The trained head, the backbone identifier
+and the text format are saved to ``<output-dir>/prm_checkpoint.pt`` for
+consumption by :class:`PRMInferencer`.
 
 The backbone stays frozen (see ``model.py``); only the linear head is updated,
 so training is fast and cheap even on modest GPUs.
@@ -22,6 +27,9 @@ import argparse
 import logging
 from pathlib import Path
 from typing import Any
+
+from prm.dataset import PRMDataset
+from prm.text import MAX_TEXT_TOKENS, prm_text
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +57,14 @@ def _build_hf_dataset(
         def __getitem__(self, idx: int) -> dict[str, Any]:
             ex = self.items[idx]
             img = Image.open(ex.image_path).convert("RGB")
-            text = f"{ex.instruction} → {ex.predicted_grounding}"
+            text = prm_text(ex.description, ex.predicted_grounding)
             enc = processor(
                 text=[text],
                 images=[img],
                 return_tensors="pt",
                 padding="max_length",
                 truncation=True,
-                max_length=64,
+                max_length=MAX_TEXT_TOKENS,
             )
             # Trainer expects flat tensors per example; drop the batch dim.
             out = {k: v.squeeze(0) for k, v in enc.items()}
@@ -122,27 +130,40 @@ def _build_trainer(
     return trainer, wrapped
 
 
+def load_training_data(
+    grounding_jsonl: Path | None, vlm_jsonl: Path | None
+) -> PRMDataset:
+    """Load the examples, or raise when the PRM could learn nothing from them."""
+    ds = PRMDataset(grounding_jsonl, vlm_jsonl=vlm_jsonl)
+    labels = {ex.label for ex in ds.examples}
+    if len(labels) < 2:
+        problem = (
+            f"all {len(ds)} examples have the label {labels.pop():+g}"
+            if labels
+            else "there are no examples"
+        )
+        raise RuntimeError(
+            f"The PRM needs right and wrong points, but {problem} "
+            f"(skipped: {ds.skip_summary()}). Wrong points come from images with "
+            "several described elements; pass the exporter's train split with "
+            "--vlm-jsonl. See prm/dataset.py."
+        )
+    return ds
+
+
 def run_training(args: argparse.Namespace) -> None:
     """Full pipeline: load dataset → build PRM → train head → checkpoint."""
     import torch
     from transformers import AutoProcessor
 
-    from prm.dataset import PRMDataset
     from prm.model import DEFAULT_BACKBONE, GroundingPRM
+
+    # ── Data ────────────────────────────────────────────────────────────
+    ds = load_training_data(args.grounding_jsonl, args.vlm_jsonl)
+    logger.info("Loaded %d labeled examples", len(ds))
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # ── Data ────────────────────────────────────────────────────────────
-    logger.info("Loading PRM dataset from %s", args.grounding_jsonl)
-    ds = PRMDataset(Path(args.grounding_jsonl))
-    if len(ds) == 0:
-        raise RuntimeError(
-            "PRMDataset is empty — check that grounding.jsonl has records "
-            "with success_source in {'wsm','pixel_diff','record_flag'}. See "
-            "prm/dataset.py for the label policy."
-        )
-    logger.info("Loaded %d labeled examples", len(ds))
 
     # ── Backbone + processor ────────────────────────────────────────────
     backbone = args.backbone or DEFAULT_BACKBONE
@@ -174,9 +195,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--grounding-jsonl",
-        required=True,
         type=Path,
-        help="Path to grounding.jsonl (rotated *.jsonl siblings are also read).",
+        default=None,
+        help=(
+            "Path to grounding.jsonl, for its action records (rotated *.jsonl "
+            "siblings are also read). Needs --vlm-jsonl, or this, or both."
+        ),
+    )
+    parser.add_argument(
+        "--vlm-jsonl",
+        type=Path,
+        default=None,
+        help=(
+            "VLM samples: the train split given to the RL script as "
+            "--train-data. Do not pass a held-out split."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -212,7 +245,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.grounding_jsonl is None and args.vlm_jsonl is None:
+        parser.error("pass --vlm-jsonl, --grounding-jsonl or both")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:

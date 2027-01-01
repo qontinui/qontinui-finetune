@@ -2,7 +2,7 @@
 
 Design choice
 -------------
-The PRM needs to score (image, instruction, predicted_grounding) tuples cheaply
+The PRM needs to score (image, description, predicted_grounding) tuples cheaply
 because the RL rollout scorer calls it K times per prompt (default K=8) per
 GRPO step. The SFT VLM backbone (UI-TARS-1.5-7B) would dominate step cost if
 reused here, so we pick a **separate, small encoder** and freeze it. Only the
@@ -21,7 +21,7 @@ embedding to a scalar.
 Inputs
 ------
 The ``forward`` signature mirrors the tuple described in the top-level
-docstring: an image tensor, tokenized instruction + predicted-grounding text.
+docstring: an image tensor and the tokenized text of ``prm.text.prm_text``.
 Callers are expected to build those inputs with a ``AutoProcessor`` that
 matches ``backbone_name``; this keeps ``GroundingPRM`` independent of the
 backbone's exact preprocessing semantics.
@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+
+from prm.text import TEXT_FORMAT
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +140,7 @@ class GroundingPRM:
         return self.train(False)
 
     def state_dict(self) -> dict[str, Any]:
-        """Return a checkpoint dict with head weights + backbone identifier.
+        """Return a checkpoint dict: head weights, backbone name, text format.
 
         We deliberately exclude the (frozen, huge) backbone state: it can be
         restored by name at load time. The linear head is the only trainable
@@ -147,6 +149,7 @@ class GroundingPRM:
         return {
             "backbone_name": self.backbone_name,
             "hidden_dim": self.hidden_dim,
+            "text_format": TEXT_FORMAT,
             "head_state": self.head.state_dict(),
         }
 

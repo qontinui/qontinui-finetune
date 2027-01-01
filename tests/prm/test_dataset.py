@@ -1,227 +1,273 @@
-"""Unit tests for ``prm.dataset`` — label policy & success_source filtering.
-
-These tests only touch the label-derivation logic; they do not require torch
-or transformers, so they run in any environment that has pytest + Python 3.12.
-"""
+"""Unit tests for ``prm.dataset``: which points are right, wrong or skipped."""
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 from pathlib import Path
+from typing import Any
 
 import pytest
+from PIL import Image
 
 from prm.dataset import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
+    FAILED_ACTION,
     LABEL_NEG,
     LABEL_POS,
+    NO_ACTION,
+    NO_DESCRIPTION,
+    NO_IMAGE,
+    NO_SUCCESS_LABEL,
+    NO_TARGET_BOX,
+    OUTSIDE_SCREEN,
+    VLM_SOURCE,
     PRMDataset,
+    PRMExample,
     record_to_example,
 )
+from qontinui_finetune.vlm_samples import MALFORMED, MISSING_IMAGE, POINT_TOLERANCE
 
 
-def _make_record(
-    success_source: str | None,
-    success: bool | None,
+def _record(
+    success_source: str | None = "wsm",
+    success: bool | None = True,
     *,
-    image_path: str = "images/deadbeef.png",
-    bbox: list[int] | None = None,
-    action_type: str = "click",
-    typed_text: str | None = None,
-) -> dict:
-    """Build a minimal GroundingRecord dict with the fields ``record_to_example``
-    actually reads."""
-    action: dict = {"type": action_type}
-    if success is not None:
-        action["success"] = success
-    if success_source is not None:
-        action["success_source"] = success_source
-    if bbox is not None:
-        action["target_bbox"] = bbox
-    if typed_text is not None:
-        action["typed_text"] = typed_text
+    description: str | None = "Save button",
+    bbox: list[int] | None = [500, 250, 100, 50],  # noqa: B006 - never changed
+    image_path: str = "images/a.png",
+) -> dict[str, Any]:
+    action: dict[str, Any] = {"type": "click"}
+    for key, value in {
+        "success": success,
+        "success_source": success_source,
+        "target_bbox": bbox,
+        "target_description": description,
+    }.items():
+        if value is not None:
+            action[key] = value
     return {
-        "image_hash": "deadbeef",
         "image_path": image_path,
         "viewport_width": 1000,
         "viewport_height": 500,
-        "elements": [],
         "action": action,
-        "source": "dynamic",
-        "timestamp": "2026-04-17T00:00:00Z",
     }
 
 
-# ---------------------------------------------------------------------------
-# record_to_example — one-off label/confidence assertions
-# ---------------------------------------------------------------------------
-
-
-class TestLabelPolicy:
-    def test_wsm_success_true(self) -> None:
-        ex = record_to_example(_make_record("wsm", True))
-        assert ex is not None
-        assert ex.label == LABEL_POS
-        assert ex.confidence == CONFIDENCE_HIGH
-        assert ex.success_source == "wsm"
-
-    def test_wsm_success_false(self) -> None:
-        ex = record_to_example(_make_record("wsm", False))
-        assert ex is not None
-        assert ex.label == LABEL_NEG
-        assert ex.confidence == CONFIDENCE_HIGH
-
-    def test_wsm_success_missing_defaults_positive(self) -> None:
-        """A WSM-stamped record without a success flag is trusted as a pass."""
-        ex = record_to_example(_make_record("wsm", None))
-        assert ex is not None
-        assert ex.label == LABEL_POS
-        assert ex.confidence == CONFIDENCE_HIGH
-
-    def test_pixel_diff_success_true(self) -> None:
-        ex = record_to_example(_make_record("pixel_diff", True))
-        assert ex is not None
-        assert ex.label == LABEL_POS
-        assert ex.confidence == CONFIDENCE_HIGH
-
-    def test_pixel_diff_success_false(self) -> None:
-        ex = record_to_example(_make_record("pixel_diff", False))
-        assert ex is not None
-        assert ex.label == LABEL_NEG
-        assert ex.confidence == CONFIDENCE_HIGH
-
-    def test_record_flag_is_downweighted(self) -> None:
-        ex = record_to_example(_make_record("record_flag", True))
-        assert ex is not None
-        assert ex.label == LABEL_POS
-        assert ex.confidence == CONFIDENCE_LOW
-
-    def test_record_flag_failure_is_downweighted(self) -> None:
-        ex = record_to_example(_make_record("record_flag", False))
-        assert ex is not None
-        assert ex.label == LABEL_NEG
-        assert ex.confidence == CONFIDENCE_LOW
-
-    def test_none_success_source_is_skipped(self) -> None:
-        assert record_to_example(_make_record(None, True)) is None
-
-    def test_unknown_success_source_is_skipped(self) -> None:
-        assert record_to_example(_make_record("some_novel_label", True)) is None
-
-    def test_static_record_without_action_is_skipped(self) -> None:
-        rec = _make_record("wsm", True)
-        rec.pop("action")
-        assert record_to_example(rec) is None
-
-
-# ---------------------------------------------------------------------------
-# Grounding string + instruction formatting
-# ---------------------------------------------------------------------------
-
-
-class TestGroundingSerialisation:
-    def test_bbox_normalises_to_point_string(self) -> None:
-        ex = record_to_example(_make_record("wsm", True, bbox=[500, 250, 100, 50]))
-        assert ex is not None
-        # Center: (550, 275) / (1000, 500) → (0.55, 0.55)
-        assert ex.predicted_grounding == "<point>0.55 0.55</point>"
-
-    def test_missing_bbox_falls_back_to_center(self) -> None:
-        ex = record_to_example(_make_record("wsm", True, bbox=None))
-        assert ex is not None
-        assert ex.predicted_grounding == "<point>0.50 0.50</point>"
-
-    def test_click_instruction(self) -> None:
-        ex = record_to_example(_make_record("wsm", True, action_type="click"))
-        assert ex is not None
-        assert ex.instruction == "click the target"
-
-    def test_type_instruction_with_text(self) -> None:
-        ex = record_to_example(
-            _make_record("wsm", True, action_type="type", typed_text="hello")
-        )
-        assert ex is not None
-        assert ex.instruction == "type 'hello'"
-
-    def test_type_instruction_without_text(self) -> None:
-        ex = record_to_example(_make_record("wsm", True, action_type="type"))
-        assert ex is not None
-        assert ex.instruction == "type the text"
-
-
-# ---------------------------------------------------------------------------
-# PRMDataset — from_records + disk-backed
-# ---------------------------------------------------------------------------
-
-
-class TestPRMDataset:
-    def test_from_records_skips_none_and_static(self) -> None:
-        recs = [
-            _make_record("wsm", True),
-            _make_record("pixel_diff", False),
-            _make_record("record_flag", True),
-            _make_record(None, True),  # skip
-            _make_record("unknown_src", True),  # skip
+def _sample(image: Path, prompt: str, answer: str) -> dict[str, Any]:
+    return {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image.as_uri()},
+                    {"type": "text", "text": prompt},
+                ],
+            },
+            {"role": "assistant", "content": answer},
         ]
-        # Add a static record (no action at all)
-        static = _make_record("wsm", True)
-        static.pop("action")
-        recs.append(static)
+    }
 
-        ds = PRMDataset.from_records(recs)
-        assert len(ds) == 3
-        sources = [ex.success_source for ex in ds.examples]
-        assert sources == ["wsm", "pixel_diff", "record_flag"]
 
-    def test_from_records_preserves_labels_and_confidence(self) -> None:
-        ds = PRMDataset.from_records(
-            [
-                _make_record("wsm", True),
-                _make_record("pixel_diff", False),
-                _make_record("record_flag", True),
-            ]
-        )
-        pairs = [(ex.success_source, ex.label, ex.confidence) for ex in ds.examples]
-        assert pairs == [
-            ("wsm", LABEL_POS, CONFIDENCE_HIGH),
-            ("pixel_diff", LABEL_NEG, CONFIDENCE_HIGH),
-            ("record_flag", LABEL_POS, CONFIDENCE_LOW),
-        ]
+@pytest.fixture
+def screen(tmp_path: Path) -> Path:
+    path = tmp_path / "images" / "a.png"
+    path.parent.mkdir()
+    Image.new("RGB", (8, 8)).save(path)
+    return path
 
-    def test_reads_jsonl_from_disk(self, tmp_path: Path) -> None:
-        recs = [
-            _make_record("wsm", True),
-            _make_record("pixel_diff", False),
-            _make_record(None, True),  # should be skipped
-        ]
-        jsonl = tmp_path / "grounding.jsonl"
-        with open(jsonl, "w", encoding="utf-8") as fh:
-            for r in recs:
-                fh.write(json.dumps(r) + "\n")
-        ds = PRMDataset(jsonl)
-        assert len(ds) == 2
 
-    def test_empty_file_produces_empty_dataset(self, tmp_path: Path) -> None:
-        jsonl = tmp_path / "grounding.jsonl"
-        jsonl.write_text("", encoding="utf-8")
-        ds = PRMDataset(jsonl)
-        assert len(ds) == 0
-
-    def test_missing_image_path_is_skipped(self) -> None:
-        rec = _make_record("wsm", True)
-        rec["image_path"] = ""
-        assert record_to_example(rec) is None
+def _summary(ds: PRMDataset) -> list[tuple[str, str, float]]:
+    return [(e.description, e.predicted_grounding, e.label) for e in ds.examples]
 
 
 # ---------------------------------------------------------------------------
-# Indexing / protocol
+# Action records
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "success", "confidence"),
+    [
+        ("wsm", True, CONFIDENCE_HIGH),
+        ("wsm", None, CONFIDENCE_HIGH),  # a WSM stamp without a flag is a pass
+        ("pixel_diff", True, CONFIDENCE_HIGH),
+        ("record_flag", True, CONFIDENCE_LOW),
+    ],
+)
+def test_successful_action_is_a_right_point(
+    source: str, success: bool | None, confidence: float
+) -> None:
+    # Centre: (550, 275) / (1000, 500)
+    assert record_to_example(_record(source, success)) == PRMExample(
+        image_path="images/a.png",
+        description="Save button",
+        point=(0.55, 0.55),
+        label=LABEL_POS,
+        confidence=confidence,
+        source=source,
+    )
+
+
+def test_point_is_written_as_the_exporter_writes_it() -> None:
+    example = record_to_example(_record(bbox=[500, 250, 100, 50]))
+    assert isinstance(example, PRMExample)
+    assert example.predicted_grounding == "<point>0.55 0.55</point>"
+
+
+_STATIC = _record()
+del _STATIC["action"]
+
+
+@pytest.mark.parametrize(
+    ("record", "reason"),
+    [
+        (_STATIC, NO_ACTION),
+        (_record(None), NO_SUCCESS_LABEL),
+        (_record("some_novel_label"), NO_SUCCESS_LABEL),
+        (_record("pixel_diff", None), NO_SUCCESS_LABEL),
+        (_record("wsm", False), FAILED_ACTION),
+        (_record("pixel_diff", False), FAILED_ACTION),
+        (_record("record_flag", False), FAILED_ACTION),
+        (_record(image_path=""), NO_IMAGE),
+        (_record(description=None), NO_DESCRIPTION),
+        (_record(description=""), NO_DESCRIPTION),
+        (_record(bbox=None), NO_TARGET_BOX),
+        (_record(bbox=[980, 250, 100, 50]), OUTSIDE_SCREEN),
+        (_record(bbox=[-1500, 250, 100, 50]), OUTSIDE_SCREEN),
+        (_record(bbox=[500, 480, 100, 50]), OUTSIDE_SCREEN),
+        (_record() | {"viewport_width": 0}, OUTSIDE_SCREEN),
+    ],
+)
+def test_unusable_record_is_skipped_and_counted(
+    record: dict[str, Any], reason: str
+) -> None:
+    ds = PRMDataset.from_records([record, _record()])
+    assert len(ds) == 1
+    assert ds.skipped == {reason: 1}
+
+
+# ---------------------------------------------------------------------------
+# VLM samples and wrong points
+# ---------------------------------------------------------------------------
+
+
+def test_two_elements_on_one_image_give_two_right_and_two_wrong_points(
+    screen: Path,
+) -> None:
+    ds = PRMDataset.from_records(
+        [],
+        vlm_samples=[
+            _sample(screen, "Find and point to: Save", "<point>0.10 0.20</point>"),
+            _sample(screen, "Where is the Cancel?", "<point>0.80 0.90</point>"),
+        ],
+    )
+    assert _summary(ds) == [
+        ("Save", "<point>0.10 0.20</point>", LABEL_POS),
+        ("Cancel", "<point>0.80 0.90</point>", LABEL_POS),
+        ("Save", "<point>0.80 0.90</point>", LABEL_NEG),
+        ("Cancel", "<point>0.10 0.20</point>", LABEL_NEG),
+    ]
+    assert {e.source for e in ds.examples} == {VLM_SOURCE}
+
+
+def test_thousand_scale_sample_is_converted(screen: Path) -> None:
+    prompt = (
+        "Locate the following element in the screenshot and output its position as "
+        "<point>x y</point> where x and y are integers between 0 and 1000 "
+        "(normalized coordinates).\n\nElement: OK button"
+    )
+    ds = PRMDataset.from_records(
+        [], vlm_samples=[_sample(screen, prompt, "<point>123 456</point>")]
+    )
+    assert _summary(ds) == [("OK button", "<point>0.12 0.46</point>", LABEL_POS)]
+
+
+def test_action_record_and_sample_of_one_image_are_partners(
+    screen: Path, tmp_path: Path
+) -> None:
+    """Also covers reading both files, and that a wrong point keeps the weight of
+    the example it is made from."""
+    grounding = tmp_path / "grounding.jsonl"
+    grounding.write_text(json.dumps(_record("record_flag")) + "\nnot json\n")
+    vlm = tmp_path / "vlm_train.jsonl"
+    gone = _sample(tmp_path / "gone.png", "Where is the X?", "<point>0.1 0.1</point>")
+    cancel = _sample(screen, "Where is the Cancel?", "<point>0.10 0.10</point>")
+    vlm.write_text(f"{json.dumps(cancel)}\n{json.dumps(gone)}\n")
+
+    ds = PRMDataset(grounding, vlm_jsonl=vlm)
+
+    assert _summary(ds) == [
+        ("Save button", "<point>0.55 0.55</point>", LABEL_POS),
+        ("Cancel", "<point>0.10 0.10</point>", LABEL_POS),
+        ("Save button", "<point>0.10 0.10</point>", LABEL_NEG),
+        ("Cancel", "<point>0.55 0.55</point>", LABEL_NEG),
+    ]
+    assert [e.confidence for e in ds.examples] == [0.5, 1.0, 0.5, 1.0]
+    assert ds.skipped == {MALFORMED: 1, MISSING_IMAGE: 1}
+
+
+def test_no_wrong_point_is_within_tolerance_of_the_same_description() -> None:
+    def at(x: int, description: str) -> dict[str, Any]:
+        return _record(description=description, bbox=[x, 250, 0, 0])
+
+    ds = PRMDataset.from_records(
+        [
+            at(100, "row"),
+            at(900, "row"),  # right for "row" too
+            at(140, "near the first row"),
+            at(860, "near the second row"),
+            at(500, "Save"),
+        ]
+    )
+    right = [e for e in ds.examples if e.label == LABEL_POS]
+    wrong = [e for e in ds.examples if e.label == LABEL_NEG]
+    assert len(right) == len(wrong) == 5
+    for e in wrong:
+        for r in right:
+            if r.description == e.description:
+                assert math.dist(e.point, r.point) > POINT_TOLERANCE
+    assert [e.point[0] for e in wrong if e.description == "row"] == [0.5, 0.5]
+
+
+def test_no_wrong_point_without_a_partner() -> None:
+    ds = PRMDataset.from_records(
+        [
+            _record(),
+            _record(description="Save icon", bbox=[510, 250, 100, 50]),  # too near
+            _record(description="Cancel", bbox=[0, 0, 9, 9], image_path="b.png"),
+        ]
+    )
+    assert [e.label for e in ds.examples] == [LABEL_POS] * 3
+
+
+# ---------------------------------------------------------------------------
+# PRMDataset — files and protocol
+# ---------------------------------------------------------------------------
+
+
+def test_reads_rotated_files_and_logs_the_skip_counts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "grounding.jsonl").write_text(json.dumps(_record()) + "\n")
+    (tmp_path / "grounding.1.jsonl").write_text(
+        json.dumps(_record("wsm", False)) + "\n" + json.dumps(_record()) + "\n"
+    )
+    with caplog.at_level(logging.INFO):
+        ds = PRMDataset(tmp_path / "grounding.jsonl")
+    assert len(ds) == 2
+    assert "failed action: 1" in caplog.text
+
+
+def test_missing_grounding_file_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="typo.jsonl"):
+        PRMDataset(tmp_path / "typo.jsonl")
 
 
 def test_dataset_supports_indexing() -> None:
-    ds = PRMDataset.from_records([_make_record("wsm", True)])
-    ex = ds[0]
-    assert ex.success_source == "wsm"
+    ds = PRMDataset.from_records([_record()])
+    assert ds[0].source == "wsm"
     with pytest.raises(IndexError):
         _ = ds[1]
