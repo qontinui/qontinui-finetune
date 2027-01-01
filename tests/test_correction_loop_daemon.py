@@ -1318,6 +1318,41 @@ class TestWaitUntilServed:
             self._wait(tmp_path, llama_swap)
 
 
+def test_tick_ships_through_a_server_that_reads_the_config(
+    tmp_path: Path, llama_swap: _LlamaSwap
+) -> None:
+    """Only docker, the database and the evaluation itself are replaced."""
+    config = _shipping_config(tmp_path)
+    config.api_base = f"http://127.0.0.1:{llama_swap.server.server_port}/v1"
+    _make_ready_candidate(tmp_path, config)
+    llama_swap.listed, llama_swap.root = [], None
+    asked: list[Any] = []
+
+    def restart(command: list[str], **_kwargs: Any) -> Any:
+        assert command == ["docker", "restart", config.llama_swap_container]
+        models = _models(config)
+        llama_swap.listed = list(models)
+        llama_swap.root = models["qontinui-grounding-v6"]["cmd"].split()[2]
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def evaluate(**_kwargs: Any) -> Any:
+        asked.extend(llama_swap.requests)
+        return _passing_report()
+
+    with (
+        patch.object(daemon_mod, "_is_pid_alive", return_value=False),
+        patch.object(daemon_mod, "_apply_post_merge_patches", return_value=True),
+        patch.object(daemon_mod.subprocess, "run", side_effect=restart),
+        patch.dict(sys.modules, {"psycopg": MagicMock()}),
+        _inject_shadow_eval(side_effect=evaluate),
+    ):
+        tick(config)
+
+    assert _last_decision(config)["shipped"] is True
+    assert asked[-1] == "/v1/chat/completions"
+    assert llama_swap.root == "/models/qontinui-grounding-v6"
+
+
 class TestNewCorrections:
     """A run starts only for corrections that the last one did not have."""
 
