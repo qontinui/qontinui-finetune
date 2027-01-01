@@ -488,11 +488,11 @@ candidate that fails the gate is not tried again.
 If the daemon is stopped during an evaluation, `.evaluation.json` stays behind and
 the next tick uses it to put things right, whatever the flags say. Do not delete
 it. Until that has worked, the daemon does nothing else and logs the error on
-every tick. The cause is a failing `docker restart` or a config that someone made
-unreadable.
+every tick. The cause is a failing `docker restart`, a config that someone made
+unreadable, or a ship history that cannot be written.
 
-On Windows the checkpoint is renamed while the container has it mounted. Nobody
-has tried that yet, so watch the first ship there.
+On Windows the checkpoint is renamed while the container has it mounted. The tests
+do not cover that, so watch the first ship there.
 
 A candidate name can ship only once. While `<models_dir>/<candidate-model>`
 exists, the daemon neither retrains nor ships, and logs that
@@ -545,6 +545,7 @@ one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has
   "swapped_from": "qontinui-grounding-v5",
   "swapped_to": "qontinui-grounding-v6",
   "alias_taken_from": "qontinui-grounding-v1",
+  "candidate_dir": "/data/qontinui-root/models/qontinui-grounding-v6-candidate-20260421T140102Z/merged",
   "blocking_domains": [],
   "reason": "reload-via:docker restart llama-swap-llama-swap-1",
   "eval_report_path": "datasets/vga-corrections/logs/shadow-eval-20260421T191020Z.json",
@@ -553,7 +554,8 @@ one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has
 ```
 
 `swapped_from` is the baseline. `alias_taken_from` is the entry that had the
-`qontinui-grounding` alias before a ship.
+`qontinui-grounding` alias before a ship. `candidate_dir` is where the run left the
+checkpoint; a ship moves it from there.
 
 When the gate blocks, `reason` is `gate-blocked: failed` or
 `gate-blocked: not_enough_evidence`, and `blocking_domains` lists each domain

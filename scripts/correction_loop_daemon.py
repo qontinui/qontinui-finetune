@@ -884,6 +884,8 @@ class ShipStatus:
     swapped_to: str | None = None
     # The entry that held the shipping alias before the candidate.
     alias_taken_from: str | None = None
+    # Where the run left its checkpoint. No two runs share it.
+    candidate_dir: str | None = None
     # Nothing was decided, and a later tick tries again.
     retry: bool = False
     blocking_domains: list[tuple[str, float | None]] = field(default_factory=list)
@@ -1103,7 +1105,7 @@ def _reload_llama_swap(config: DaemonConfig) -> str:
 
 def _check_container(config: DaemonConfig) -> None:
     """Raise when docker does not know the llama-swap container."""
-    cmd = ["docker", "inspect", config.llama_swap_container]
+    cmd = ["docker", "container", "inspect", config.llama_swap_container]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed: {result.stderr.strip()}")
@@ -1225,8 +1227,8 @@ def _recover_evaluation(config: DaemonConfig) -> bool:
             return True
 
         logger.warning("finishing an interrupted ship")
-        reload_method = _reload_llama_swap(config)
-        if not _ship_is_recorded(config, evaluation.candidate_model):
+        # Recorded first: if that fails on every tick, llama-swap keeps running.
+        if not _ship_is_recorded(config, evaluation.candidate_dir):
             original = _parse_llama_swap_config(config_path, evaluation.original_text)
             _append_ship_history(
                 config,
@@ -1236,10 +1238,12 @@ def _recover_evaluation(config: DaemonConfig) -> bool:
                     swapped_from=evaluation.baseline_model,
                     swapped_to=evaluation.candidate_model,
                     alias_taken_from=_shipping_alias_holder(original),
-                    reason=f"interrupted ship finished; reload-via:{reload_method}",
+                    candidate_dir=evaluation.candidate_dir,
+                    reason="shipped, but interrupted before it was recorded",
                 ),
                 None,
             )
+        _reload_llama_swap(config)
         _clear_lockfile(config)
         path.unlink()
     except Exception:
@@ -1323,6 +1327,7 @@ def _append_ship_history(
         "swapped_from": status.swapped_from,
         "swapped_to": status.swapped_to,
         "alias_taken_from": status.alias_taken_from,
+        "candidate_dir": status.candidate_dir,
         "blocking_domains": [
             {"target_process": tp, "delta_pp": dp} for tp, dp in status.blocking_domains
         ],
@@ -1334,9 +1339,11 @@ def _append_ship_history(
     if gate_report is not None:
         record["report"] = gate_report
 
+    line = json.dumps(record, separators=(",", ":")) + "\n"
+    if history_path.exists() and not history_path.read_bytes().endswith(b"\n"):
+        line = "\n" + line  # a full disk or a crash cut the last record off
     with history_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, separators=(",", ":")))
-        f.write("\n")
+        f.write(line)
 
 
 def _refuse_unmeasured_ship(config: DaemonConfig, reason: str) -> ShipStatus:
@@ -1352,7 +1359,7 @@ def _refuse_unmeasured_ship(config: DaemonConfig, reason: str) -> ShipStatus:
     return status
 
 
-def _ship_is_recorded(config: DaemonConfig, candidate_model: str) -> bool:
+def _ship_is_recorded(config: DaemonConfig, candidate_dir: str) -> bool:
     """Return whether the newest record in the ship history is this ship."""
     path = config.corrections_dir / _SHIP_HISTORY_NAME
     if not path.exists():
@@ -1362,7 +1369,7 @@ def _ship_is_recorded(config: DaemonConfig, candidate_model: str) -> bool:
         newest = json.loads(lines[-1])
     except (IndexError, ValueError):  # empty, or cut off by a crash
         return False
-    return bool(newest["shipped"]) and newest["swapped_to"] == candidate_model
+    return bool(newest["shipped"]) and newest.get("candidate_dir") == candidate_dir
 
 
 def _check_database(pg_url: str) -> None:
@@ -1418,10 +1425,11 @@ def _trigger_ship(
         return _refuse_unmeasured_ship(config, f"training data unknown: {exc}")
 
     try:
+        import psycopg  # type: ignore[import-not-found]  # noqa: F401
         from qontinui_train.evaluation.shadow_eval import run_shadow_eval
     except ImportError as exc:
-        logger.error("shadow_eval not importable: %s", exc)
-        return _refuse_unmeasured_ship(config, f"shadow_eval import: {exc}")
+        logger.error("cannot run shadow-eval: %s", exc)
+        return _refuse_unmeasured_ship(config, f"cannot run shadow-eval: {exc}")
 
     try:
         _plan_evaluation(config, candidate_dir)
@@ -1498,6 +1506,7 @@ def _evaluate_and_ship(
             timestamp=ts,
             swapped_from=config.baseline_model,
             swapped_to=config.candidate_model_name,
+            candidate_dir=str(candidate_dir),
             blocking_domains=blocking,
             eval_report_path=report_path,
         )
