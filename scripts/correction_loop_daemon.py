@@ -61,9 +61,11 @@ Activation knobs (env vars)
     Postgres connection string for shadow-eval. Required when
     ``QONTINUI_VGA_AUTO_SHIP=1``.
 
-``QONTINUI_VGA_BASELINE_MODEL`` (default ``qontinui-grounding-v5``).
-    The model the candidate must beat. The evaluation compares logged calls,
-    so this must be the name that clients request.
+``QONTINUI_VGA_BASELINE_MODEL`` (default: the entry that holds the
+    ``qontinui-grounding`` alias in the llama-swap config).
+    The model the candidate must beat, read once at the start of each
+    evaluation. The evaluation compares logged calls, so when you set this,
+    name the model that answers clients.
 
 ``QONTINUI_VGA_CANDIDATE_VERSION`` (default ``v6``).
     Appended to ``qontinui-grounding-`` to form the candidate model
@@ -84,6 +86,20 @@ Run
 ``python -m qontinui_finetune.correction_loop_daemon --once`` (one tick)
 or ``python scripts/correction_loop_daemon.py --watch`` (long-running).
 
+Two commands serve a host whose llama-swap config is exported from a tracked
+spec. Both need ``QONTINUI_VGA_CORRECTIONS_DIR`` as an absolute path. They print
+what they did and exit 0, or print the reason to stderr, change nothing and
+exit 1.
+
+``--carry-ship <staged config>``
+    Run on a newly exported config before it replaces the live file. Follows
+    the recorded ships from the model that holds the alias in it, and gives the
+    alias to the model they lead to.
+
+``--withdraw-ship``
+    Take back the latest ship that is still in force. The live config changes
+    with the next export. Until then the daemon evaluates no candidate.
+
 Operational notes
 -----------------
 - The training subprocess is detached: SIGINT-ing the daemon does NOT
@@ -101,8 +117,8 @@ Operational notes
   ``.evaluation.json`` holds the way back. A tick that finds this file was
   preceded by one that did not finish, and puts things right first.
 - ``.ship-history.jsonl`` at the top of ``corrections_dir`` is an
-  append-only log of every ship decision (pass or block). Use it to
-  audit automatic deployments.
+  append-only log of every ship decision (pass or block) and withdrawal. Use
+  it to audit automatic deployments. ``--carry-ship`` reads it, so keep it.
 """
 
 from __future__ import annotations
@@ -110,6 +126,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -210,7 +227,8 @@ class DaemonConfig:
     auto_retrain: bool
     auto_ship: bool
     tick_seconds: int
-    baseline_model: str
+    # None means the model that holds the shipping alias.
+    baseline_model: str | None
     candidate_version: str
     api_base: str
     llama_swap_container: str
@@ -253,7 +271,7 @@ class DaemonConfig:
             auto_retrain=_parse_bool_env(_ENV_AUTO_RETRAIN, default=False),
             auto_ship=_parse_bool_env(_ENV_AUTO_SHIP, default=False),
             tick_seconds=int(os.environ.get(_ENV_TICK_SECONDS, "300")),
-            baseline_model=os.environ.get(_ENV_BASELINE_MODEL, "qontinui-grounding-v5"),
+            baseline_model=os.environ.get(_ENV_BASELINE_MODEL) or None,
             candidate_version=os.environ.get(_ENV_CANDIDATE_VERSION, "v6"),
             api_base=os.environ.get(_ENV_API_BASE, "http://localhost:8100/v1"),
             llama_swap_container=os.environ.get(
@@ -969,9 +987,9 @@ def _dump_llama_swap_config(data: dict[str, Any]) -> bytes:
     return text.encode("utf-8")
 
 
-def _shipped_aliases(config: DaemonConfig) -> list[str]:
-    """Return the llama-swap aliases that the shipped candidate holds."""
-    return [f"grounding-{config.candidate_version}", _SHIPPING_ALIAS]
+def _shipped_aliases(model: str) -> list[str]:
+    """Return the llama-swap aliases that ``model`` holds once it has shipped."""
+    return [model.removeprefix("qontinui-"), _SHIPPING_ALIAS]
 
 
 def _shipping_alias_holder(data: dict[str, Any]) -> str | None:
@@ -979,6 +997,13 @@ def _shipping_alias_holder(data: dict[str, Any]) -> str | None:
         if _SHIPPING_ALIAS in (entry.get("aliases") or []):
             return str(name)
     return None
+
+
+def _require_alias_holder(path: Path, data: dict[str, Any]) -> str:
+    holder = _shipping_alias_holder(data)
+    if holder is None:
+        raise ValueError(f"no entry in {path} holds {_SHIPPING_ALIAS}")
+    return holder
 
 
 def _container_path(config: DaemonConfig, model_dir: Path) -> str:
@@ -993,53 +1018,60 @@ def _model_paths(data: dict[str, Any], name: str) -> list[str]:
     return [path.rstrip("/") for _, path in _MODEL_PATH_RE.findall(command)]
 
 
-def _refuse_name_clash(config: DaemonConfig, data: dict[str, Any]) -> None:
-    """Raise when another entry's names stand in the candidate's way.
+def _refuse_name_clash(path: Path, data: dict[str, Any], name: str) -> None:
+    """Raise when another entry's names stand in the way of the model ``name``.
 
-    That is an alias that repeats the candidate's name, or an entry named like
-    an alias that shipping gives the candidate.
+    That is an alias that repeats its name, or an entry named like an alias that
+    shipping gives it.
     """
-    name = config.candidate_model_name
     for key, entry in data["models"].items():
         if key == name:
             continue
-        if name in (entry.get("aliases") or []) or key in _shipped_aliases(config):
-            raise ValueError(
-                f"the {key} entry in {config.llama_swap_config} clashes with {name}"
-            )
+        if name in (entry.get("aliases") or []) or key in _shipped_aliases(name):
+            raise ValueError(f"the {key} entry in {path} clashes with {name}")
 
 
-def _with_evaluation_entry(
-    config: DaemonConfig, data: dict[str, Any], merged_dir: Path
-) -> bytes:
-    """Return the config with an entry that serves ``merged_dir`` for evaluation.
+def _add_entry(
+    path: Path, data: dict[str, Any], *, name: str, model_path: str, like: str
+) -> None:
+    """Add an entry called ``name`` that serves ``model_path``.
 
-    The entry is the baseline's with another model and no aliases, so that both
-    models run with the same settings. It takes the place of an entry a person
-    added under the candidate's name.
+    ``data`` is the config at ``path``. The entry is the one called ``like`` with
+    another model and no aliases, so that both models run with the same settings.
+    It takes the place of an entry a person added under the same name.
     """
-    name = config.candidate_model_name
-    baseline = config.baseline_model
-    _refuse_name_clash(config, data)
-    if baseline == name or baseline not in data["models"]:
-        raise ValueError(f"no {baseline} entry to copy in {config.llama_swap_config}")
-    entry = copy.deepcopy(data["models"][baseline])
+    _refuse_name_clash(path, data, name)
+    if like == name or like not in data["models"]:
+        raise ValueError(f"no {like} entry to copy in {path}")
+    entry = copy.deepcopy(data["models"][like])
     command = str(entry.get("cmd", ""))
     for pattern, value, what in (
-        (_MODEL_PATH_RE, _container_path(config, merged_dir), "model path"),
+        (_MODEL_PATH_RE, model_path, "model path"),
         (_SERVED_NAME_RE, name, "--served-model-name"),
     ):
         command, found = pattern.subn(rf"\g<1>{value}", command)
         if found != 1:
             raise ValueError(
-                f"the {baseline} entry in {config.llama_swap_config} has "
-                f"{found} of {what}; it must have one"
+                f"the {like} entry in {path} has {found} of {what}; it must have one"
             )
     entry["cmd"] = command
     entry["useModelName"] = name
     entry.pop("aliases", None)
     data["models"][name] = entry
-    return _dump_llama_swap_config(data)
+
+
+def _give_shipped_aliases(data: dict[str, Any], name: str) -> None:
+    """Move the aliases of a shipped model to the entry called ``name``.
+
+    llama-swap does not load a config in which two entries share an alias.
+    """
+    taken = _shipped_aliases(name)
+    for entry in data["models"].values():
+        aliases = entry.get("aliases") or []
+        if set(taken) & set(aliases):
+            entry["aliases"] = [a for a in aliases if a not in taken]
+    shipped = data["models"][name]
+    shipped["aliases"] = [*(shipped.get("aliases") or []), *taken]
 
 
 def _atomic_swap_llama_swap_config(
@@ -1049,15 +1081,14 @@ def _atomic_swap_llama_swap_config(
 
     The entry that serves ``merged_dir`` is pointed at the live directory and
     takes over ``qontinui-grounding`` and its own ``grounding-<version>`` from
-    whichever entries have them: llama-swap does not load a config in which two
-    entries share an alias. Comments in the file are lost.
+    whichever entries have them. Comments in the file are lost.
 
     Raises ``ValueError`` when no entry of the candidate's name serves
     ``merged_dir``, which means that someone edited the file.
     """
     name = config.candidate_model_name
     data = _load_llama_swap_config(config.llama_swap_config)
-    _refuse_name_clash(config, data)
+    _refuse_name_clash(config.llama_swap_config, data, name)
     wanted = _container_path(config, merged_dir)
     if _model_paths(data, name) != [wanted]:
         raise ValueError(
@@ -1066,13 +1097,7 @@ def _atomic_swap_llama_swap_config(
     candidate = data["models"][name]
     live_path = _container_path(config, config.candidate_live_dir)
     candidate["cmd"] = _MODEL_PATH_RE.sub(rf"\g<1>{live_path}", candidate["cmd"])
-
-    taken = _shipped_aliases(config)
-    for entry in data["models"].values():
-        aliases = entry.get("aliases") or []
-        if set(taken) & set(aliases):
-            entry["aliases"] = [a for a in aliases if a not in taken]
-    candidate["aliases"] = [*(candidate.get("aliases") or []), *taken]
+    _give_shipped_aliases(data, name)
 
     content = _dump_llama_swap_config(data)
     evaluation.shipped_sha256 = hashlib.sha256(content).hexdigest()
@@ -1149,19 +1174,26 @@ def _save_evaluation(config: DaemonConfig, evaluation: _Evaluation) -> None:
 
 
 def _plan_evaluation(
-    config: DaemonConfig, merged_dir: Path
+    config: DaemonConfig, merged_dir: Path, baseline: str
 ) -> tuple[_Evaluation, bytes]:
     """Return the evaluation of ``merged_dir`` and its config. Changes nothing."""
     path = config.llama_swap_config
     original = path.read_bytes().decode("utf-8")
     data = _parse_llama_swap_config(path, original)
-    content = _with_evaluation_entry(config, data, merged_dir)
+    _add_entry(
+        path,
+        data,
+        name=config.candidate_model_name,
+        model_path=_container_path(config, merged_dir),
+        like=baseline,
+    )
+    content = _dump_llama_swap_config(data)
     evaluation = _Evaluation(
         config_path=str(path),
         original_text=original,
         evaluation_sha256=hashlib.sha256(content).hexdigest(),
         candidate_model=config.candidate_model_name,
-        baseline_model=config.baseline_model,
+        baseline_model=baseline,
         candidate_dir=str(merged_dir),
         candidate_path=_container_path(config, merged_dir),
         live_dir=str(config.candidate_live_dir),
@@ -1319,8 +1351,6 @@ def _append_ship_history(
     config: DaemonConfig, status: ShipStatus, gate_report: dict[str, Any] | None
 ) -> None:
     """Append a decision record to ``.ship-history.jsonl``."""
-    history_path = config.corrections_dir / _SHIP_HISTORY_NAME
-    history_path.parent.mkdir(parents=True, exist_ok=True)
     record: dict[str, Any] = {
         "ts": (status.timestamp or datetime.now(UTC)).isoformat(),
         "shipped": status.shipped,
@@ -1339,19 +1369,111 @@ def _append_ship_history(
     if gate_report is not None:
         record["report"] = gate_report
 
-    line = json.dumps(record, separators=(",", ":")) + "\n"
-    if history_path.exists() and not history_path.read_bytes().endswith(b"\n"):
-        line = "\n" + line  # a full disk or a crash cut the last record off
-    with history_path.open("a", encoding="utf-8") as f:
-        f.write(line)
+    _append_history_record(config, record)
 
 
-def _refuse_unmeasured_ship(config: DaemonConfig, reason: str) -> ShipStatus:
+def _append_history_record(config: DaemonConfig, record: dict[str, Any]) -> None:
+    """Append one whole line to the ship history, or raise and add nothing.
+
+    Only a crash or a power loss can leave part of a line. Such a last line is
+    kept, on a line of its own.
+    """
+    path = config.corrections_dir / _SHIP_HISTORY_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n"
+    with path.open("a+b", buffering=0) as f:
+        size = f.seek(0, os.SEEK_END)
+        if size:
+            f.seek(size - 1)
+            if f.read(1) != b"\n":
+                logger.warning("the last line of %s has no end; was it cut off?", path)
+                line = b"\n" + line
+        try:
+            if f.write(line) != len(line):
+                raise OSError(f"could not write a whole record to {path}")
+            os.fsync(f.fileno())
+        except OSError:
+            f.truncate(size)
+            raise
+
+
+@dataclass
+class _Ships:
+    """What the ship history adds up to."""
+
+    # (alias_taken_from, swapped_to) of each ship in force, oldest first. Each
+    # one took the alias from the model that the one before it shipped.
+    in_force: list[tuple[str, str]] = field(default_factory=list)
+    # Models whose last ship was withdrawn and that no exported spec named since.
+    withdrawn: set[str] = field(default_factory=set)
+
+    def add(self, record: dict[str, Any]) -> None:
+        """Apply the next record. Records of blocked ships change nothing."""
+        if record.get("shipped"):
+            model, taken_from = record["swapped_to"], record["alias_taken_from"]
+            if not isinstance(model, str) or not isinstance(taken_from, str):
+                raise ValueError("swapped_to and alias_taken_from must name models")
+            # The alias was back on taken_from, or a spec had named it, so the
+            # ships after it are out of force.
+            while self.in_force and self.in_force[-1][1] != taken_from:
+                self.in_force.pop()
+            self.in_force.append((taken_from, model))
+            self.withdrawn.discard(model)
+        elif "withdrawn" in record:
+            if not self.in_force or self.in_force[-1][1] != record["withdrawn"]:
+                raise ValueError("it withdraws a ship that is not the latest in force")
+            self.withdrawn.add(self.in_force.pop()[1])
+            if self.in_force:
+                # An earlier ship of the same name is in force again.
+                self.withdrawn.discard(self.in_force[-1][1])
+        elif "named_by_spec" in record:
+            self.withdrawn.discard(record["named_by_spec"])
+
+    def lead_from(self, holder: str) -> str:
+        """Return the model that the ships lead to from ``holder``.
+
+        Each ship is passed once, in order, so a cycle ends.
+        """
+        for taken_from, model in self.in_force:
+            if taken_from == holder:
+                holder = model
+        return holder
+
+
+def _read_ships(config: DaemonConfig) -> _Ships | None:
+    """Read the ship history. Returns None when there is no such file.
+
+    Raises when it cannot be read or a line in it is not a record.
+    """
+    path = config.corrections_dir / _SHIP_HISTORY_NAME
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    ships = _Ships()
+    for number, line in enumerate(content.split(b"\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("not a JSON object")
+            ships.add(record)
+        except (KeyError, ValueError) as exc:
+            raise ValueError(
+                f"line {number} of {path} is not a usable record: {exc!r}"
+            ) from exc
+    return ships
+
+
+def _refuse_unmeasured_ship(
+    config: DaemonConfig, reason: str, baseline: str | None = None
+) -> ShipStatus:
     """Record that the candidate was not shipped because it was not measured."""
     status = ShipStatus(
         shipped=False,
         timestamp=datetime.now(UTC),
-        swapped_from=config.baseline_model,
+        swapped_from=baseline or config.baseline_model,
         swapped_to=config.candidate_model_name,
         reason=reason,
     )
@@ -1388,6 +1510,33 @@ def _count_attempt(config: DaemonConfig) -> int:
     attempt = int(lock.get("evaluation_attempts", 0)) + 1
     _write_lockfile(config, {**lock, "evaluation_attempts": attempt})
     return attempt
+
+
+def _why_alias_is_unsettled(config: DaemonConfig, holder: str) -> str | None:
+    """Return why no ship may take the alias from ``holder`` yet, or None.
+
+    An exported spec never leads to a withdrawn model, so a ship that follows
+    one would be lost with the next export.
+    """
+    try:
+        ships = _read_ships(config)
+    except (OSError, ValueError) as exc:
+        return f"cannot read the ship history: {exc}"
+    if ships is not None and holder in ships.withdrawn:
+        return (
+            f"{holder} was withdrawn but still holds {_SHIPPING_ALIAS} in "
+            f"{config.llama_swap_config}; export the spec first"
+        )
+    return None
+
+
+def _wait_recorded(config: DaemonConfig, reason: str, baseline: str) -> ShipStatus:
+    """Let the candidate wait, and record the reason once, not on every tick."""
+    lock = _read_lockfile(config) or {}
+    if lock.get("waiting_reason") != reason:
+        _refuse_unmeasured_ship(config, reason, baseline)
+        _write_lockfile(config, {**lock, "waiting_reason": reason})
+    return ShipStatus(shipped=False, reason=reason, retry=True)
 
 
 def _trigger_ship(
@@ -1432,10 +1581,19 @@ def _trigger_ship(
         return _refuse_unmeasured_ship(config, f"cannot run shadow-eval: {exc}")
 
     try:
-        _plan_evaluation(config, candidate_dir)
+        path = config.llama_swap_config
+        holder = _require_alias_holder(path, _load_llama_swap_config(path))
+        # Read once: the whole evaluation compares with this model.
+        baseline = config.baseline_model or holder
+        _plan_evaluation(config, candidate_dir, baseline)
     except Exception as exc:  # noqa: BLE001 - any unusable config is refused
         logger.error("cannot add the candidate to the llama-swap config: %s", exc)
         return _refuse_unmeasured_ship(config, f"cannot serve the candidate: {exc}")
+
+    unsettled = _why_alias_is_unsettled(config, holder)
+    if unsettled is not None:
+        logger.error("the candidate waits: %s", unsettled)
+        return _wait_recorded(config, unsettled, baseline)
 
     # Without these no evaluation can begin. The candidate waits for them, which
     # costs production nothing, so it is not an attempt.
@@ -1450,13 +1608,13 @@ def _trigger_ship(
     if attempt > _MAX_ATTEMPTS:
         reason = f"the daemon ended during the last of {_MAX_ATTEMPTS} attempts"
         logger.error("not evaluating the candidate: %s", reason)
-        return _refuse_unmeasured_ship(config, reason)
+        return _refuse_unmeasured_ship(config, reason, baseline)
 
     def evaluate() -> dict[str, Any]:
         report: dict[str, Any] = run_shadow_eval(
             pg_url=pg_url,
             candidate_model=config.candidate_model_name,
-            baseline_model=config.baseline_model,
+            baseline_model=baseline,
             api_base=config.api_base,
             corrections_dir=config.corrections_dir,
             trained_on=trained_on,
@@ -1464,25 +1622,30 @@ def _trigger_ship(
         return report
 
     try:
-        return _evaluate_and_ship(config, candidate_dir, evaluate)
+        return _evaluate_and_ship(config, candidate_dir, baseline, evaluate)
     except Exception as exc:
         logger.exception("attempt %d of %d failed", attempt, _MAX_ATTEMPTS)
         if attempt < _MAX_ATTEMPTS:
             return ShipStatus(shipped=False, reason=str(exc), retry=True)
         return _refuse_unmeasured_ship(
-            config, f"{_MAX_ATTEMPTS} attempts failed, the last with: {exc}"
+            config,
+            f"{_MAX_ATTEMPTS} attempts failed, the last with: {exc}",
+            baseline,
         )
 
 
 def _evaluate_and_ship(
-    config: DaemonConfig, candidate_dir: Path, evaluate: Callable[[], dict[str, Any]]
+    config: DaemonConfig,
+    candidate_dir: Path,
+    baseline: str,
+    evaluate: Callable[[], dict[str, Any]],
 ) -> ShipStatus:
     """Serve the candidate, call ``evaluate`` for its report, and obey that.
 
     Unless the candidate ships, the llama-swap config is put back, also when
     this raises because something did not work.
     """
-    evaluation, content = _plan_evaluation(config, candidate_dir)
+    evaluation, content = _plan_evaluation(config, candidate_dir, baseline)
     _save_evaluation(config, evaluation)
     swapped = False
     try:
@@ -1504,15 +1667,16 @@ def _evaluate_and_ship(
         status = ShipStatus(
             shipped=passed,
             timestamp=ts,
-            swapped_from=config.baseline_model,
+            swapped_from=baseline,
             swapped_to=config.candidate_model_name,
             candidate_dir=str(candidate_dir),
             blocking_domains=blocking,
             eval_report_path=report_path,
         )
         if passed:
-            status.alias_taken_from = _shipping_alias_holder(
-                _load_llama_swap_config(config.llama_swap_config)
+            path = config.llama_swap_config
+            status.alias_taken_from = _require_alias_holder(
+                path, _load_llama_swap_config(path)
             )
             # The directory moves first, so that llama-swap finds the model at
             # its live path.
@@ -1553,6 +1717,110 @@ def _evaluate_and_ship(
         status.reason = f"gate-blocked: {verdict}"
         _append_ship_history(config, status, report)
     return status
+
+
+# ---------------------------------------------------------------------------
+# Commands for the export of a tracked llama-swap config
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _settled_history(config: DaemonConfig) -> Iterator[None]:
+    """Keep ticks out. Raises unless the ship history is there and up to date.
+
+    A relative or missing directory would look like a host that never shipped.
+    """
+    directory = config.corrections_dir
+    if not directory.is_absolute():
+        raise ValueError(f"set {_ENV_CORRECTIONS_DIR} to an absolute path")
+    if not directory.is_dir():
+        raise ValueError(f"{directory} ({_ENV_CORRECTIONS_DIR}) is not a directory")
+    with _only_tick(config) as alone:
+        if not alone:
+            raise RuntimeError("the daemon is in the middle of a tick; try again later")
+        if _evaluation_path(config).exists():
+            raise RuntimeError(
+                f"{_evaluation_path(config)} shows an unfinished evaluation or ship; "
+                "let the daemon finish it with its next tick"
+            )
+        yield
+
+
+def carry_ship(config: DaemonConfig, staged: Path) -> str:
+    """Apply the ships in force to the config at ``staged``.
+
+    Returns what was done. Raises, with the file unchanged, when the ships
+    cannot be read or the model they lead to cannot be served.
+    """
+    with _settled_history(config):
+        text = staged.read_text(encoding="utf-8")
+        data = _parse_llama_swap_config(staged, text)
+        ships = _read_ships(config)
+        if ships is None:
+            return (
+                f"no ship history in {config.corrections_dir}: nothing has shipped, "
+                f"{staged} is unchanged"
+            )
+        holder = _require_alias_holder(staged, data)
+        model = ships.lead_from(holder)
+        if model == holder:
+            if holder in ships.withdrawn:
+                # The spec asks for it now, so the alias is no leftover there.
+                _append_history_record(
+                    config,
+                    {
+                        "ts": datetime.now(UTC).isoformat(),
+                        "shipped": False,
+                        "named_by_spec": holder,
+                        "reason": "the exported spec gives the alias to this model",
+                    },
+                )
+            return f"no ship to carry from {holder}: {staged} is unchanged"
+
+        live_dir = config.models_dir / model
+        if not (live_dir / "config.json").is_file():
+            raise FileNotFoundError(
+                f"{model} has shipped, but there is no model in {live_dir} "
+                f"({_ENV_MODELS_DIR})"
+            )
+        _add_entry(
+            staged,
+            data,
+            name=model,
+            model_path=_container_path(config, live_dir),
+            like=holder,
+        )
+        _give_shipped_aliases(data, model)
+        # The comment at the top says what the file was rendered from.
+        heading = itertools.takewhile(
+            lambda line: line.startswith("#"), text.splitlines(keepends=True)
+        )
+        content = "".join(heading).encode("utf-8") + _dump_llama_swap_config(data)
+        _replace_file(staged, content)
+        return f"carried the ship of {model}: it takes {_SHIPPING_ALIAS} from {holder}"
+
+
+def withdraw_ship(config: DaemonConfig) -> str:
+    """Record that the latest ship in force is withdrawn. Returns what was done."""
+    with _settled_history(config):
+        ships = _read_ships(config)
+        if ships is None or not ships.in_force:
+            raise ValueError("no ship is in force, so there is nothing to withdraw")
+        taken_from, model = ships.in_force[-1]
+        _append_history_record(
+            config,
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "shipped": False,
+                "withdrawn": model,
+                "reason": f"withdrawn; it had taken the alias from {taken_from}",
+            },
+        )
+        return (
+            f"withdrew the ship of {model}, which had taken {_SHIPPING_ALIAS} from "
+            f"{taken_from}. The live config is unchanged: export the spec and "
+            "recreate the container now"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1723,15 +1991,27 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--once",
         action="store_true",
         help="Run one tick and exit — useful for smoke tests and cron.",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--watch",
         action="store_true",
-        help="Long-running mode (default when --once not specified).",
+        help="Long-running mode (the default).",
+    )
+    mode.add_argument(
+        "--carry-ship",
+        type=Path,
+        metavar="STAGED_CONFIG",
+        help="Apply the ships in force to an exported config that is not live yet.",
+    )
+    mode.add_argument(
+        "--withdraw-ship",
+        action="store_true",
+        help="Take back the latest ship in force, from the next export on.",
     )
     parser.add_argument(
         "--log-level",
@@ -1746,6 +2026,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     config = DaemonConfig.from_env()
+
+    if args.withdraw_ship or args.carry_ship is not None:
+        try:
+            if args.withdraw_ship:
+                print(withdraw_ship(config))
+            else:
+                print(carry_ship(config, args.carry_ship))
+        except Exception as exc:  # noqa: BLE001 - the caller stops on any failure
+            print(f"FAILED, nothing was changed: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.once:
         tick(config)
