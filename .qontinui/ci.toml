@@ -22,6 +22,8 @@ repo = "qontinui/qontinui-schemas"
 pin = "default-branch"
 
 # qontinui's pyproject.toml: path = "../multistate"
+# coord skips a sibling registered to another tenant. multistate is registered to
+# qontinui-automation, so until this repository moves there too, check it out by hand.
 [[siblings]]
 repo = "qontinui/multistate"
 pin = "default-branch"

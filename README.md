@@ -292,7 +292,8 @@ qontinui-finetune/
 ```bash
 # Install the package and the dev group (pytest, ruff, mypy, pre-commit)
 # into a Poetry-managed virtual environment. The path dependencies expect
-# sibling checkouts of qontinui, qontinui-train and qontinui-schemas.
+# sibling checkouts of qontinui, qontinui-train, qontinui-schemas and
+# multistate (which qontinui depends on).
 poetry install
 ```
 
