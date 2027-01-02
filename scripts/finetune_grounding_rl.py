@@ -491,11 +491,12 @@ def run_training(args: argparse.Namespace) -> None:
     logger.info("Loading RL training samples from %s", args.train_data)
     train_dataset = build_dataset(*load_samples(Path(args.train_data)))
 
+    # ── PRM ──────────────────────────────────────────────────────────────
+    # Before the policy model, so that a refused checkpoint fails quickly.
+    prm = load_prm(args.prm_checkpoint)
+
     # ── Model ────────────────────────────────────────────────────────────
     model, processor = load_policy_model(args)
-
-    # ── PRM ──────────────────────────────────────────────────────────────
-    prm = load_prm(args.prm_checkpoint)
 
     # ── Reward ───────────────────────────────────────────────────────────
     reward_fn = make_reward_fn(

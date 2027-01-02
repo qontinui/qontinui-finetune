@@ -15,7 +15,13 @@ from qontinui_train.vlm_sample import PROMPT_TEMPLATES, build_description
 
 from prm.dataset import PRMDataset, PRMExample
 from prm.text import MAX_TEXT_TOKENS, prm_text
-from prm.train import _build_hf_dataset, load_training_data, parse_args, run_training
+from prm.train import (
+    _build_hf_dataset,
+    _build_trainer,
+    load_training_data,
+    parse_args,
+    run_training,
+)
 from scripts.finetune_grounding_rl import build_dataset, make_reward_fn
 
 SAVE = {"role": "button", "text": "Save", "bbox": [500, 250, 100, 50]}
@@ -133,3 +139,45 @@ def test_at_least_one_input_is_required(capsys: pytest.CaptureFixture[str]) -> N
     with pytest.raises(SystemExit):
         parse_args(["--output-dir", "out"])
     assert "--vlm-jsonl" in capsys.readouterr().err
+
+
+def test_the_trainer_moves_the_backbone_with_the_head(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    # "meta" stands in for the GPU: it shows which parameters a move reaches.
+    prm = SimpleNamespace(backbone=torch.nn.Linear(4, 4), head=torch.nn.Linear(4, 1))
+    args = SimpleNamespace(epochs=1, batch_size=1, lr=1e-4, seed=1)
+
+    _, wrapped = _build_trainer(prm, [], tmp_path, args)
+    wrapped.train()
+    assert not prm.backbone.training
+    assert prm.head.training
+
+    wrapped.to("meta")
+    assert prm.backbone.weight.device.type == "meta"
+    assert prm.head.weight.device.type == "meta"
+
+
+def test_the_trainer_scores_its_own_modules_and_saves_no_checkpoint(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    used: list[tuple[Any, Any]] = []
+
+    class StubPRM:
+        backbone = torch.nn.Linear(4, 4)
+        head = torch.nn.Linear(4, 1)
+
+        def score(self, backbone: Any, head: Any, inputs: dict[str, Any]) -> Any:
+            used.append((backbone, head))
+            return head(backbone(inputs["x"])).squeeze(-1)
+
+    prm = StubPRM()
+    items = [{"x": torch.zeros(4), "labels": 1.0, "confidence": 1.0}]
+    args = SimpleNamespace(epochs=1, batch_size=1, lr=1e-4, seed=1)
+    trainer, wrapped = _build_trainer(prm, items, tmp_path, args)
+    # Stand-ins for the per-GPU copies that DataParallel makes.
+    wrapped.backbone, wrapped.head = torch.nn.Linear(4, 4), torch.nn.Linear(4, 1)
+    trainer.train()
+
+    assert used == [(wrapped.backbone, wrapped.head)]
+    assert not list(tmp_path.rglob("checkpoint-*"))

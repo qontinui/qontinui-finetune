@@ -201,9 +201,14 @@ class GroundingPRM:
         -------
         torch.Tensor of shape ``(batch,)`` — raw process reward scalars.
         """
-        outputs = self.backbone(**inputs)
-        pooled = self._pool(outputs)
-        reward = self.head(pooled).squeeze(-1)
-        return reward
+        return self.score(self.backbone, self.head, inputs)
+
+    def score(self, backbone: Any, head: Any, inputs: dict[str, Any]) -> Any:
+        """``forward`` through the given modules.
+
+        Training passes its own, which are per-GPU copies when it uses several.
+        """
+        pooled = self._pool(backbone(**inputs))
+        return head(pooled).squeeze(-1)
 
     __call__ = forward

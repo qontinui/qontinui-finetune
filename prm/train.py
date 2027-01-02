@@ -91,8 +91,9 @@ def _build_trainer(
         per_device_train_batch_size=args.batch_size,
         learning_rate=args.lr,
         logging_steps=10,
-        save_strategy="epoch",
-        save_total_limit=2,
+        # Nothing resumes from a Trainer checkpoint, and each one would hold a
+        # copy of the frozen backbone. run_training saves the head afterwards.
+        save_strategy="no",
         report_to="none",
         dataloader_num_workers=0,
         remove_unused_columns=False,
@@ -106,13 +107,21 @@ def _build_trainer(
         def __init__(self, prm: Any) -> None:
             super().__init__()
             self.prm = prm
-            # Register the head so its params show up in .parameters().
+            # ``prm`` is not a Module, so register both parts: Trainer moves only
+            # registered modules to the GPU.
+            self.backbone = prm.backbone
             self.head = prm.head
+
+        def train(self, mode: bool = True) -> Any:
+            super().train(mode)
+            # The backbone is frozen: keep it in eval mode.
+            self.backbone.eval()
+            return self
 
         def forward(self, **inputs: Any) -> Any:
             labels = inputs.pop("labels", None)
             confidence = inputs.pop("confidence", None)
-            reward = self.prm.forward(**inputs)
+            reward = self.prm.score(self.backbone, self.head, inputs)
             if labels is None:
                 return {"reward": reward}
             loss_per = (reward - labels.to(reward.dtype)) ** 2

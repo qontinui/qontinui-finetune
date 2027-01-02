@@ -272,3 +272,26 @@ def test_image_uri_round_trips_a_network_share() -> None:
 def test_image_uri_round_trips_a_real_path(tmp_path: Path) -> None:
     path = tmp_path / "a b#1%20.png"
     assert Path(image_path_from_uri(path.as_uri())) == path
+
+
+def test_a_refused_prm_stops_before_the_policy_model_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded: list[str] = []
+
+    def refuse(_checkpoint: str | None) -> Any:
+        raise ValueError("retrain")
+
+    monkeypatch.setattr(rl, "_import_grpo", lambda: (None, None))
+    monkeypatch.setattr(rl, "load_policy_model", lambda _args: loaded.append("model"))
+    monkeypatch.setattr(rl, "load_prm", refuse)
+    uri = _png(tmp_path / "a.png", RED)
+    train = tmp_path / "train.jsonl"
+    sample = _sample(uri, "click OK", "<point>0.5 0.5</point>")
+    train.write_text(json.dumps(sample), encoding="utf-8")
+
+    argv = ["--train-data", str(train), "--output-dir", str(tmp_path / "out")]
+    with pytest.raises(ValueError, match="retrain"):
+        rl.run_training(rl.parse_args(argv))
+
+    assert loaded == []
