@@ -1,0 +1,34 @@
+# .qontinui/ci.toml: the CI manifest coord's allocator and the runner's CI lane read.
+#
+# [[siblings]] are the checkouts this repository's path dependencies need beside it.
+# The allocator provisions them with a new worktree, so `poetry install` can resolve
+# the path dependencies there. It installs nothing itself. Expansion is one level deep, so the siblings' own path dependencies are
+# listed too: multistate is here for qontinui.
+version = 1
+
+# pyproject.toml: path = "../qontinui"
+[[siblings]]
+repo = "qontinui/qontinui"
+pin = "default-branch"
+
+# pyproject.toml: path = "../qontinui-train"
+[[siblings]]
+repo = "qontinui/qontinui-train"
+pin = "default-branch"
+
+# pyproject.toml: path = "../qontinui-schemas" (qontinui and qontinui-train need it too)
+[[siblings]]
+repo = "qontinui/qontinui-schemas"
+pin = "default-branch"
+
+# qontinui's pyproject.toml: path = "../multistate"
+[[siblings]]
+repo = "qontinui/multistate"
+pin = "default-branch"
+
+# The steps check only that the files every commit must keep are tracked. The tests
+# are not run here: they need torch and the ML stack.
+[[steps]]
+name = "baseline"
+command = ["git", "ls-files", "--error-unmatch", "LICENSE", "CLA.md", ".qontinui/config.yml", "pyproject.toml"]
+timeout_secs = 300
