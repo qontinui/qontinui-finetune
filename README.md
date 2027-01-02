@@ -394,6 +394,8 @@ the llama-swap config when the evaluation report says its gate passed.
 
 - One tick (smoke test / cron): `python scripts/correction_loop_daemon.py --once`
 - Long-running: `python -m qontinui_finetune.correction_loop_daemon --watch`
+- Keep a ship across a config export, or roll one back: see "Exporting the
+  llama-swap config" below.
 
 The default tick interval is 300s. Both the retrain and ship side-effects
 are off by default — the daemon only logs intent until the flags are set.
@@ -410,7 +412,7 @@ are off by default — the daemon only logs intent until the flags are set.
 | `QONTINUI_VGA_AUTO_SHIP` | `false` | Set to `1`/`true` to serve and evaluate the candidate and, if its gate passes, ship it |
 | `QONTINUI_VGA_TICK_SECONDS` | `300` | Tick interval in watch mode |
 | `QONTINUI_PG_URL` | – | Postgres URL for shadow-eval; required when `AUTO_SHIP=1` |
-| `QONTINUI_VGA_BASELINE_MODEL` | `qontinui-grounding-v5` | Model the candidate must beat. The evaluation compares logged calls, so name the model that clients request |
+| `QONTINUI_VGA_BASELINE_MODEL` | the entry that holds the `qontinui-grounding` alias in the llama-swap config | Model the candidate must beat, read once at the start of each evaluation. The evaluation compares logged calls, so when you set this, name the model that answers clients |
 | `QONTINUI_VGA_CANDIDATE_VERSION` | `v6` | Suffix appended to `qontinui-grounding-` |
 | `QONTINUI_VGA_API_BASE` | `http://localhost:8100/v1` | llama-swap OpenAI-compat endpoint |
 | `QONTINUI_VGA_LLAMA_SWAP_CONTAINER` | `llama-swap-llama-swap-1` | Container name for reload (docker restart) |
@@ -484,8 +486,9 @@ An evaluation that could not be carried out, for example because the candidate
 did not load, is tried three times, one tick apart. While the database does not
 answer or docker does not know the container, the candidate waits. What waiting
 cannot change is refused at once, before llama-swap is touched: missing training
-files, a config the candidate does not fit in, or a name that is in use. A
-candidate that fails the gate is not tried again.
+files, a config the candidate does not fit in or in which no entry holds
+`qontinui-grounding`, or a name that is in use. A candidate that fails the gate is
+not tried again.
 
 If the daemon is stopped during an evaluation, `.evaluation.json` stays behind and
 the next tick uses it to put things right, whatever the flags say. Do not delete
@@ -500,8 +503,57 @@ A candidate name can ship only once. While `<models_dir>/<candidate-model>`
 exists, the daemon neither retrains nor ships, and logs that
 `QONTINUI_VGA_CANDIDATE_VERSION` must be raised.
 
-On a host whose config is rendered from the qontinui-stack repository, a ship
-also needs a pull request there. The next render removes the entry otherwise.
+### Exporting the llama-swap config
+
+On a host whose config is exported from the qontinui-stack repository, a ship is
+host state: it needs no pull request there. The export step must run `--carry-ship`
+on the exported file before it replaces the live one. In Git Bash:
+
+```bash
+QONTINUI_VGA_CORRECTIONS_DIR=<the daemon's corrections dir, absolute> \
+QONTINUI_VGA_MODELS_DIR=D:/qontinui-root/models \
+  python D:/qontinui-root/qontinui-finetune/scripts/correction_loop_daemon.py \
+  --carry-ship "$STAGE/config.yaml"
+```
+
+It starts at the model that holds `qontinui-grounding` in that file and follows the
+recorded ships. If they lead to another model, it adds that model's entry, a copy of
+the holder's, and moves the aliases to it. The comment at the top of the file stays;
+the others are lost. If no ship starts at that holder, the spec wins and the file
+does not change. So a spec that names a new holder replaces what has shipped.
+
+Exit code 0 means the file is ready to go live now, and one line on stdout says what
+was done. Replace the live file at once: the command keeps the daemon out only while
+it runs, and the export undoes a ship that lands in between.
+
+The ships in force form one chain. When a ship took the alias from a model that is
+not at the end of it, the alias had been moved back on the host, or a spec had named
+that model. The ships after that model no longer count; if it is not in the chain,
+none of the earlier ships do, even when an older spec is exported again.
+
+On any other exit code the file is unchanged, stderr says why, and the export must
+stop. Exit code 1 means for example that:
+
+- `QONTINUI_VGA_CORRECTIONS_DIR` is not set to an absolute path of a directory. A
+  directory without a `.ship-history.jsonl` is a host where nothing has shipped.
+- The history cannot be read. The message names the line; repair it as described
+  under "Ship history".
+- The model is not in `<models_dir>/<model>`.
+- No entry in the file holds `qontinui-grounding`, the holder's entry cannot be
+  copied, or another entry already uses one of the shipped model's names.
+- A tick is running or an evaluation is unfinished. Run the export again later.
+
+Python needs PyYAML.
+
+To **roll back a ship**, run the same command with `--withdraw-ship` instead of
+`--carry-ship <file>`, then export the spec and recreate the container at once. It
+takes back the latest ship still in force: after v5 → v6 → v7, one withdrawal returns
+to v6 and a second to the spec. It changes only the history, never the live config,
+and exits with 1 when no ship is in force. Until the export, the live alias stays on
+the withdrawn model. The daemon then lets a finished candidate wait, and records
+`export the spec first` once. A candidate also waits while the ship history cannot be
+read. The withdrawn model's directory stays, so the next run needs a new
+`QONTINUI_VGA_CANDIDATE_VERSION`.
 
 ### Ship gate
 
@@ -525,9 +577,11 @@ logged calls needs about 100 corrections before a candidate can pass.
 ### Lockfile
 
 `.retrain.lock` JSON blob has: `pid`, `started_at`, `reason`, `output_dir`,
-`log_path`, `dataset_dir`, `candidate_model`, `correction_counts`, `status`, and
-`evaluation_attempts` once an evaluation was tried. To clear a stale lock
-(for example, if the daemon crashed mid-retrain and the trainer also died):
+`log_path`, `dataset_dir`, `candidate_model`, `correction_counts`, `status`,
+`evaluation_attempts` once an evaluation was tried, and `waiting_reason` once the
+candidate had to wait for an export or a repair of the ship history. To clear a
+stale lock (for example, if the daemon crashed mid-retrain and the trainer also
+died):
 
 ```bash
 rm datasets/vga-corrections/.retrain.lock
@@ -538,7 +592,8 @@ The daemon will re-evaluate the gate on the next tick.
 ### Ship history
 
 With `QONTINUI_VGA_AUTO_SHIP=1`, every ship decision — pass or block — appends
-one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has:
+one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Keep this file:
+the export step reads it. Each record of a decision has:
 
 ```json
 {
@@ -546,7 +601,7 @@ one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has
   "shipped": true,
   "swapped_from": "qontinui-grounding-v5",
   "swapped_to": "qontinui-grounding-v6",
-  "alias_taken_from": "qontinui-grounding-v1",
+  "alias_taken_from": "qontinui-grounding-v5",
   "candidate_dir": "/data/qontinui-root/models/qontinui-grounding-v6-candidate-20260421T140102Z/merged",
   "blocking_domains": [],
   "reason": "reload-via:docker restart llama-swap-llama-swap-1",
@@ -555,9 +610,11 @@ one JSON line to `datasets/vga-corrections/.ship-history.jsonl`. Each record has
 }
 ```
 
-`swapped_from` is the baseline. `alias_taken_from` is the entry that had the
-`qontinui-grounding` alias before a ship. `candidate_dir` is where the run left the
-checkpoint; a ship moves it from there.
+`swapped_from` is the baseline. It can be `null` when the candidate was refused
+before its evaluation was planned and `QONTINUI_VGA_BASELINE_MODEL` is not set.
+`alias_taken_from` is the entry that had the `qontinui-grounding` alias before a
+ship. `candidate_dir` is where the run left the checkpoint; a ship moves it from
+there.
 
 When the gate blocks, `reason` is `gate-blocked: failed` or
 `gate-blocked: not_enough_evidence`, and `blocking_domains` lists each domain
@@ -565,6 +622,19 @@ that did not pass with its `delta_pp`, which is `null` when the domain had no
 corrected rows to score. Each domain's `gate_failures` in `report` says why.
 When the candidate could not be measured, `reason` says what went wrong and
 there is no `report`.
+
+Two other records have only `ts`, `shipped` (false), `reason` and one more field.
+`withdrawn` names the model whose ship `--withdraw-ship` took back. `named_by_spec`
+names a withdrawn model that an exported spec gives the alias to, which makes it an
+ordinary holder again.
+
+`--carry-ship`, `--withdraw-ship` and the next evaluation stop at a line they cannot
+use and name it. Repair that line; do not delete the file:
+
+- A crash can cut a line off. If the complete record follows it, delete the cut-off
+  line. Otherwise complete it.
+- A ship recorded by an older daemon has no `alias_taken_from`. Add it, with the name
+  of the model that held `qontinui-grounding` before that ship.
 
 Inspect with `jq`:
 

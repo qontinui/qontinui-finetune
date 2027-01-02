@@ -7,10 +7,11 @@ Covers the retrain + ship state machine end-to-end with heavy mocking:
 - _wait_until_served is patched, and tested apart against a local server
 - _apply_post_merge_patches is patched so no real JSON edits
 
-Split into three groups:
+Split into four groups:
 1. Gate evaluation (no side effects)
 2. Retrain state transitions (lockfile lifecycle)
 3. Ship state transitions (gate block vs pass)
+4. The export commands (--carry-ship and --withdraw-ship)
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -148,7 +150,7 @@ def _make_config(
         auto_retrain=auto_retrain,
         auto_ship=auto_ship,
         tick_seconds=300,
-        baseline_model="qontinui-grounding-v5",
+        baseline_model=None,
         candidate_version=candidate_version,
         api_base="http://localhost:8100/v1",
         llama_swap_container="llama-swap-test",
@@ -462,6 +464,11 @@ def _tick_ready(config: DaemonConfig, **world: Any) -> MagicMock:
     return evaluate
 
 
+def _history(config: DaemonConfig) -> list[dict[str, Any]]:
+    lines = (config.corrections_dir / ".ship-history.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
 def _last_decision(config: DaemonConfig) -> dict[str, Any]:
     """Return the one decision in the ship history."""
     history = (config.corrections_dir / ".ship-history.jsonl").read_text()
@@ -546,13 +553,13 @@ def _make_config_yaml(
             "qontinui-grounding-v1",
             _VLLM,
             "/models/qontinui-grounding-v1",
-            ["qontinui-grounding", "grounding-v1"],
+            ["grounding-v1"],
         )
         + _config_entry(
             "qontinui-grounding-v5",
             server,
             "/models/qontinui-grounding-v5",
-            ["grounding-v5"],
+            ["qontinui-grounding", "grounding-v5"],
         )
     )
     if key is not None:
@@ -617,7 +624,7 @@ class TestShipTick:
         assert candidate["useModelName"] == "qontinui-grounding-v6"
         assert candidate["aliases"] == ["grounding-v6", "qontinui-grounding"]
         # Nothing else changed but the holder of the shipping alias.
-        before["qontinui-grounding-v1"]["aliases"].remove("qontinui-grounding")
+        before["qontinui-grounding-v5"]["aliases"].remove("qontinui-grounding")
         assert after == before
 
         assert fake.reload.call_count == 2
@@ -627,7 +634,7 @@ class TestShipTick:
         assert record["shipped"] is True
         assert record["swapped_from"] == "qontinui-grounding-v5"
         assert record["swapped_to"] == "qontinui-grounding-v6"
-        assert record["alias_taken_from"] == "qontinui-grounding-v1"
+        assert record["alias_taken_from"] == "qontinui-grounding-v5"
 
     def test_ship_intent_only_when_flag_disabled(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
@@ -800,8 +807,7 @@ class TestRefusedBeforeLlamaSwapIsTouched:
             # Entries named like an alias that shipping adds.
             ("  qontinui-grounding-v1:", "  grounding-v6:", "the grounding-v6 entry"),
             ("  qontinui-grounding-v1:", "  qontinui-grounding:", "clashes"),
-            # Nothing to copy.
-            ("  qontinui-grounding-v5:", "  other:", "no qontinui-grounding-v5 entry"),
+            ("      - qontinui-grounding\n", "", "holds qontinui-grounding"),
             ("--served-model-name qontinui-grounding-v5", "", "0 of --served-model"),
         ],
     )
@@ -815,6 +821,13 @@ class TestRefusedBeforeLlamaSwapIsTouched:
         config.llama_swap_config.write_text(text.replace(old, new))
 
         assert problem in self._refusal(config)
+
+    def test_chosen_baseline_without_an_entry(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        config.baseline_model = "other"
+        _make_ready_candidate(tmp_path, config)
+
+        assert "no other entry to copy" in self._refusal(config)
 
     @pytest.mark.parametrize(
         ("server", "count"),
@@ -956,6 +969,66 @@ class TestCandidateIsServed:
         }
 
 
+class TestBaseline:
+    """The model a candidate is compared with, read once for each evaluation."""
+
+    def _baseline_of(self, config: DaemonConfig) -> str:
+        evaluate = _tick_ready(config, return_value=_passing_report())
+        return str(evaluate.call_args.kwargs["baseline_model"])
+
+    def test_next_evaluation_compares_with_the_shipped_model(
+        self, tmp_path: Path
+    ) -> None:
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        assert self._baseline_of(config) == "qontinui-grounding-v5"
+
+        shutil.rmtree(tmp_path / "vlm-sft", ignore_errors=True)
+        config.candidate_version = "v7"
+        _make_ready_candidate(tmp_path, config)
+        assert self._baseline_of(config) == "qontinui-grounding-v6"
+
+        newest = _history(config)[-1]
+        assert newest["swapped_from"] == "qontinui-grounding-v6"
+        assert newest["alias_taken_from"] == "qontinui-grounding-v6"
+
+    def test_variable_wins(self, tmp_path: Path) -> None:
+        config = _shipping_config(tmp_path)
+        config.baseline_model = "qontinui-grounding-v1"
+        _make_ready_candidate(tmp_path, config)
+
+        assert self._baseline_of(config) == "qontinui-grounding-v1"
+        record = _last_decision(config)
+        assert record["swapped_from"] == "qontinui-grounding-v1"
+        assert record["alias_taken_from"] == "qontinui-grounding-v5"
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_variable_is_optional(
+        self, monkeypatch: pytest.MonkeyPatch, value: str | None
+    ) -> None:
+        monkeypatch.delenv("QONTINUI_VGA_BASELINE_MODEL", raising=False)
+        if value is not None:
+            monkeypatch.setenv("QONTINUI_VGA_BASELINE_MODEL", value)
+        assert DaemonConfig.from_env().baseline_model is None
+
+    def test_recovery_keeps_the_baseline(self, tmp_path: Path) -> None:
+        """After a ship the alias is on the candidate, so it must not be asked."""
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+        with (
+            _fake_world(reload=[DEFAULT, _Killed], return_value=_passing_report()),
+            pytest.raises(_Killed),
+        ):
+            tick(config)
+        saved = json.loads(_evaluation_file(config).read_text())
+        assert saved["baseline_model"] == "qontinui-grounding-v5"
+        config.baseline_model = "qontinui-grounding-v1"
+
+        _tick_ready(config)
+
+        assert _last_decision(config)["swapped_from"] == "qontinui-grounding-v5"
+
+
 def _fail_once(error: Exception) -> list[Any]:
     """A side effect that raises the first time."""
     return [error, *[DEFAULT] * 5]
@@ -1013,7 +1086,28 @@ class TestEvaluationThatDoesNotWork:
         assert fake.evaluate.call_count == 3
         record = _assert_not_shipped(config, original)
         assert "database query failed" in record["reason"]
+        assert record["swapped_from"] == "qontinui-grounding-v5"
         assert "report" not in record
+
+    def test_alias_removed_during_the_evaluation(self, tmp_path: Path) -> None:
+        """A ship that took the alias from nobody could not be carried over."""
+        config = _shipping_config(tmp_path)
+        _make_ready_candidate(tmp_path, config)
+
+        def edit(**_kwargs: Any) -> Any:
+            text = config.llama_swap_config.read_text()
+            alias = "    - qontinui-grounding\n"
+            assert text.count(alias) == 1
+            config.llama_swap_config.write_text(text.replace(alias, ""))
+            return _passing_report()
+
+        _tick_ready(config, side_effect=edit)
+        _tick_ready(config).assert_not_called()
+
+        record = _last_decision(config)
+        assert record["shipped"] is False
+        assert "holds qontinui-grounding" in record["reason"]
+        assert not config.candidate_live_dir.exists()
 
     def test_edit_made_during_the_evaluation_is_kept(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
@@ -1314,6 +1408,7 @@ class TestDaemonThatDied:
         history = config.corrections_dir / ".ship-history.jsonl"
         earlier = {
             "shipped": True,
+            "alias_taken_from": "qontinui-grounding-v5",
             "swapped_to": "qontinui-grounding-v6",
             "candidate_dir": "/models/an-earlier-run/merged",
         }
@@ -1366,7 +1461,7 @@ class TestDaemonThatDied:
         assert not _evaluation_file(config).exists()
         record = _last_decision(config)
         assert record["shipped"] is True
-        assert record["alias_taken_from"] == "qontinui-grounding-v1"
+        assert record["alias_taken_from"] == "qontinui-grounding-v5"
 
     def test_dying_every_time_ends_the_run(self, tmp_path: Path) -> None:
         config = _shipping_config(tmp_path)
@@ -1379,7 +1474,9 @@ class TestDaemonThatDied:
 
         _tick_ready(config, return_value=_passing_report()).assert_not_called()
 
-        assert "3 attempts" in _assert_not_shipped(config, original)["reason"]
+        record = _assert_not_shipped(config, original)
+        assert "3 attempts" in record["reason"]
+        assert record["swapped_from"] == "qontinui-grounding-v5"
 
 
 def test_second_tick_waits_for_the_first(tmp_path: Path) -> None:
@@ -1453,7 +1550,9 @@ class TestWaitUntilServed:
     def _wait(self, tmp_path: Path, llama_swap: _LlamaSwap) -> None:
         config = _shipping_config(tmp_path)
         config.api_base = f"http://127.0.0.1:{llama_swap.server.server_port}/v1"
-        evaluation, _ = daemon_mod._plan_evaluation(config, _run_dir(config) / "merged")
+        evaluation, _ = daemon_mod._plan_evaluation(
+            config, _run_dir(config) / "merged", "qontinui-grounding-v5"
+        )
         daemon_mod._wait_until_served(config, evaluation)
 
     @pytest.mark.parametrize("root", [_RUN_MODEL_PATH, None])
@@ -1826,3 +1925,415 @@ class TestRunDirectories:
         assert lock is None
         assert self._left(config) == {*names, "qontinui-grounding-v6"}
         assert "raise QONTINUI_VGA_CANDIDATE_VERSION" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# The export commands
+# ---------------------------------------------------------------------------
+
+
+def _name(version: str) -> str:
+    return f"qontinui-grounding-{version}"
+
+
+def _ship_record(taken_from: str, to: str) -> dict[str, Any]:
+    return {
+        "shipped": True,
+        "alias_taken_from": _name(taken_from),
+        "swapped_to": _name(to),
+    }
+
+
+class TestExportCommands:
+    """Run through main(), as an export step runs them."""
+
+    HEADING = "# RENDERED, do not edit\n# source: abc:docker/llama-swap/config.yaml\n"
+
+    @pytest.fixture
+    def config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DaemonConfig:
+        """A host with no history, and its daemon's environment."""
+        config = _shipping_config(tmp_path)
+        config.corrections_dir.mkdir()
+        for name, path in (
+            ("CORRECTIONS_DIR", config.corrections_dir),
+            ("MODELS_DIR", config.models_dir),
+            ("LLAMA_SWAP_CONFIG", config.llama_swap_config),
+        ):
+            monkeypatch.setenv(f"QONTINUI_VGA_{name}", str(path))
+        return config
+
+    @pytest.fixture
+    def staged(self, config: DaemonConfig, tmp_path: Path) -> Path:
+        """The spec as exported: v5 holds the alias."""
+        path = tmp_path / "staging" / "config.yaml"
+        path.parent.mkdir()
+        path.write_text(self.HEADING + _DEPLOYED_CONFIG.read_text("utf-8"), "utf-8")
+        return path
+
+    def _record(self, config: DaemonConfig, *records: dict[str, Any]) -> None:
+        with (config.corrections_dir / ".ship-history.jsonl").open("a") as f:
+            f.writelines(json.dumps(record) + "\n" for record in records)
+
+    def _live(self, config: DaemonConfig, *versions: str) -> None:
+        for version in versions:
+            directory = config.models_dir / _name(version)
+            directory.mkdir(parents=True)
+            (directory / "config.json").write_text("{}")
+
+    def _holder(self, path: Path) -> str | None:
+        return daemon_mod._shipping_alias_holder(yaml.safe_load(path.read_text()))
+
+    def _carry(self, staged: Path) -> int:
+        return daemon_mod.main(["--carry-ship", str(staged)])
+
+    def _withdraw(self) -> int:
+        return daemon_mod.main(["--withdraw-ship"])
+
+    def _assert_carry_fails(
+        self, staged: Path, capsys: pytest.CaptureFixture[str], problem: str
+    ) -> None:
+        before = staged.read_bytes()
+        assert self._carry(staged) == 1
+        assert staged.read_bytes() == before
+        assert list(staged.parent.iterdir()) == [staged]
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert problem in err
+
+    def _assert_unchanged(self, staged: Path) -> None:
+        before = staged.read_bytes()
+        assert self._carry(staged) == 0
+        assert staged.read_bytes() == before
+
+    def test_export_after_a_real_ship_keeps_it(
+        self, config: DaemonConfig, staged: Path, tmp_path: Path
+    ) -> None:
+        shutil.copy(staged, config.llama_swap_config)
+        _make_ready_candidate(tmp_path, config)
+        _tick_ready(config, return_value=_passing_report())
+        live = _models(config)
+        assert self._holder(config.llama_swap_config) == _name("v6")
+
+        assert self._carry(staged) == 0
+
+        assert yaml.safe_load(staged.read_text())["models"] == live
+        assert staged.read_text().startswith(self.HEADING)
+
+    def test_two_ships_lead_to_the_second(
+        self, config: DaemonConfig, staged: Path
+    ) -> None:
+        self._record(
+            config,
+            _ship_record("v5", "v6"),
+            {"shipped": False, "swapped_to": _name("v7"), "reason": "gate-blocked"},
+            _ship_record("v6", "v7"),
+        )
+        self._live(config, "v7")
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v7")
+        models = yaml.safe_load(staged.read_text())["models"]
+        assert "/models/qontinui-grounding-v7" in models[_name("v7")]["cmd"].split()
+        assert models[_name("v5")]["aliases"] == ["grounding-v5"]
+
+    def test_ship_from_an_earlier_model_replaces_the_later_ones(
+        self, config: DaemonConfig, staged: Path
+    ) -> None:
+        self._record(
+            config,
+            _ship_record("v5", "v6"),
+            _ship_record("v6", "v7"),
+            _ship_record("v6", "v8"),
+        )
+        self._live(config, "v6", "v7", "v8")
+        spec = staged.read_bytes()
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v8")
+
+        assert self._withdraw() == 0
+        staged.write_bytes(spec)
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v6")
+
+    def test_ship_after_the_alias_was_moved_back_by_hand(
+        self, config: DaemonConfig, staged: Path, tmp_path: Path
+    ) -> None:
+        original = config.llama_swap_config.read_bytes()
+        _make_ready_candidate(tmp_path, config)
+        _tick_ready(config, return_value=_passing_report())
+        config.llama_swap_config.write_bytes(original)
+        self._next_candidate(config, tmp_path)
+        _tick_ready(config, return_value=_passing_report())
+        spec = staged.read_bytes()
+
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v7")
+
+        assert self._withdraw() == 0
+        staged.write_bytes(spec)
+        self._assert_unchanged(staged)
+        # v6 was undone, not withdrawn.
+        ships = daemon_mod._read_ships(config)
+        assert ships is not None
+        assert ships.withdrawn == {_name("v7")}
+
+    def test_spec_with_a_new_holder_wins(
+        self, config: DaemonConfig, staged: Path
+    ) -> None:
+        text = staged.read_text()
+        staged.write_text(text.replace("qontinui-grounding-v5", _name("v9")))
+        self._record(config, _ship_record("v5", "v6"))
+        self._live(config, "v6")
+        self._assert_unchanged(staged)
+
+    def test_ships_in_a_circle_end(self, config: DaemonConfig, staged: Path) -> None:
+        self._record(config, _ship_record("v5", "v6"), _ship_record("v6", "v5"))
+        self._assert_unchanged(staged)
+        self._record(config, _ship_record("v5", "v6"))
+        self._live(config, "v6")
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v6")
+
+    def test_no_history_file_means_no_ship(
+        self,
+        config: DaemonConfig,
+        staged: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        self._assert_unchanged(staged)
+        assert "no ship history" in capsys.readouterr().out
+
+    def test_missing_live_directory(
+        self, config: DaemonConfig, staged: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._record(config, _ship_record("v5", "v6"))
+        self._assert_carry_fails(staged, capsys, "there is no model in")
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b'{"shipped":tr',
+            b"[]",
+            b"\xff",
+            b'{"withdrawn":"x"}',
+            b'{"shipped":true,"alias_taken_from":"a"}',
+            b'{"shipped":true,"alias_taken_from":"a","swapped_to":null}',
+            b'{"shipped":true,"swapped_to":"b"}',
+            b'{"shipped":true,"alias_taken_from":null,"swapped_to":"b"}',
+        ],
+    )
+    def test_corrupt_line(
+        self,
+        config: DaemonConfig,
+        staged: Path,
+        capsys: pytest.CaptureFixture[str],
+        line: bytes,
+    ) -> None:
+        self._record(config, _ship_record("v5", "v6"))
+        self._live(config, "v6")
+        with (config.corrections_dir / ".ship-history.jsonl").open("ab") as f:
+            f.write(line)
+        self._assert_carry_fails(staged, capsys, "line 2 of ")
+        assert self._withdraw() == 1
+
+    def test_history_that_cannot_be_read(
+        self, config: DaemonConfig, staged: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (config.corrections_dir / ".ship-history.jsonl").mkdir()
+        self._assert_carry_fails(staged, capsys, ".ship-history.jsonl")
+
+    def test_staged_config_without_a_holder(
+        self, config: DaemonConfig, staged: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        text = staged.read_text()
+        staged.write_text(text.replace("      - qontinui-grounding\n", ""))
+        self._record(config, _ship_record("v5", "v6"))
+        self._assert_carry_fails(staged, capsys, "holds qontinui-grounding")
+
+    @pytest.mark.parametrize("directory", [None, "corrections", "/no/such/directory"])
+    def test_corrections_directory_must_be_named(
+        self,
+        config: DaemonConfig,
+        staged: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        directory: str | None,
+    ) -> None:
+        monkeypatch.chdir(config.corrections_dir.parent)
+        monkeypatch.delenv("QONTINUI_VGA_CORRECTIONS_DIR")
+        if directory is not None:
+            monkeypatch.setenv("QONTINUI_VGA_CORRECTIONS_DIR", directory)
+        self._assert_carry_fails(staged, capsys, "QONTINUI_VGA_CORRECTIONS_DIR")
+        assert self._withdraw() == 1
+        assert "QONTINUI_VGA_CORRECTIONS_DIR" in capsys.readouterr().err
+
+    def test_commands_stay_out_of_an_evaluation(
+        self, config: DaemonConfig, staged: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._record(config, _ship_record("v5", "v6"))
+        self._live(config, "v6")
+        history = _history(config)
+        with daemon_mod._only_tick(config):
+            self._assert_carry_fails(staged, capsys, "in the middle of a tick")
+            assert self._withdraw() == 1
+        _evaluation_file(config).write_text("{}")
+        self._assert_carry_fails(staged, capsys, "unfinished evaluation or ship")
+        assert self._withdraw() == 1
+        assert _history(config) == history
+
+    def test_withdraw_takes_back_one_ship_at_a_time(
+        self, config: DaemonConfig, staged: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._record(config, _ship_record("v5", "v6"), _ship_record("v6", "v7"))
+        self._live(config, "v6", "v7")
+        live = config.llama_swap_config.read_bytes()
+        spec = staged.read_bytes()
+
+        assert self._withdraw() == 0
+        assert "withdrew the ship of qontinui-grounding-v7" in capsys.readouterr().out
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v6")
+
+        assert self._withdraw() == 0
+        staged.write_bytes(spec)
+        self._assert_unchanged(staged)
+
+        history = _history(config)
+        capsys.readouterr()
+        assert self._withdraw() == 1
+        assert "no ship is in force" in capsys.readouterr().err
+        assert _history(config) == history
+        assert config.llama_swap_config.read_bytes() == live
+
+    def test_ship_after_a_withdrawal_is_carried(
+        self, config: DaemonConfig, staged: Path
+    ) -> None:
+        self._record(config, _ship_record("v5", "v6"))
+        assert self._withdraw() == 0
+        self._record(config, _ship_record("v5", "v7"))
+        self._live(config, "v6", "v7")
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v7")
+
+    def test_withdraw_without_a_history(self, config: DaemonConfig) -> None:
+        assert self._withdraw() == 1
+        assert not (config.corrections_dir / ".ship-history.jsonl").exists()
+
+    def _next_candidate(self, config: DaemonConfig, tmp_path: Path) -> None:
+        shutil.rmtree(tmp_path / "vlm-sft", ignore_errors=True)
+        config.candidate_version = "v7"
+        _make_ready_candidate(tmp_path, config)
+
+    def _ship_v6_and_withdraw_it(self, config: DaemonConfig, tmp_path: Path) -> None:
+        """Leaves v6 as the live holder, and v7 as the finished candidate."""
+        _make_ready_candidate(tmp_path, config)
+        _tick_ready(config, return_value=_passing_report())
+        assert self._withdraw() == 0
+        self._next_candidate(config, tmp_path)
+
+    def test_withdrawn_model_may_ship_again(
+        self, config: DaemonConfig, tmp_path: Path
+    ) -> None:
+        self._ship_v6_and_withdraw_it(config, tmp_path)
+        self._record(config, _ship_record("v5", "v6"))
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+
+    def test_candidate_does_not_wait_for_a_name_that_is_in_force_again(
+        self, config: DaemonConfig, staged: Path, tmp_path: Path
+    ) -> None:
+        # Its directory was deleted by hand, so v6 could ship twice.
+        for taken_from, to in (("v5", "v6"), ("v6", "v7"), ("v7", "v6")):
+            self._record(config, _ship_record(taken_from, to))
+        assert self._withdraw() == 0
+        assert self._withdraw() == 0
+        self._live(config, "v6")
+        assert self._carry(staged) == 0
+        assert self._holder(staged) == _name("v6")
+
+        config.llama_swap_config.write_bytes(staged.read_bytes())
+        self._next_candidate(config, tmp_path)
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+
+    def test_nothing_ships_until_a_withdrawal_is_exported(
+        self, config: DaemonConfig, staged: Path, tmp_path: Path
+    ) -> None:
+        self._ship_v6_and_withdraw_it(config, tmp_path)
+        live = config.llama_swap_config.read_bytes()
+
+        with _fake_world(return_value=_passing_report()) as fake:
+            tick(config)
+            tick(config)
+        fake.reload.assert_not_called()
+        fake.evaluate.assert_not_called()
+        assert config.llama_swap_config.read_bytes() == live
+        # Recorded once, and the candidate waits.
+        _shipped, _withdrawn, refused = _history(config)
+        assert refused["shipped"] is False
+        assert "export the spec first" in refused["reason"]
+        assert refused["swapped_from"] == _name("v6")
+        assert _lock_file(config).exists()
+
+        assert self._carry(staged) == 0
+        os.replace(staged, config.llama_swap_config)
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+        newest = _history(config)[-1]
+        assert newest["shipped"] is True
+        assert newest["alias_taken_from"] == _name("v5")
+
+    def test_spec_may_name_a_withdrawn_model(
+        self, config: DaemonConfig, staged: Path, tmp_path: Path
+    ) -> None:
+        """Then the alias on it is no leftover, and the daemon goes on."""
+        self._ship_v6_and_withdraw_it(config, tmp_path)
+        shutil.copy(config.llama_swap_config, staged)
+        self._assert_unchanged(staged)
+        self._assert_unchanged(staged)
+        assert [r.get("named_by_spec") for r in _history(config)] == [
+            None,
+            None,
+            _name("v6"),
+        ]
+
+        _tick_ready(config, return_value=_passing_report()).assert_called_once()
+        assert _history(config)[-1]["alias_taken_from"] == _name("v6")
+
+    def test_nothing_ships_beside_an_unreadable_history(
+        self, config: DaemonConfig, tmp_path: Path
+    ) -> None:
+        history = config.corrections_dir / ".ship-history.jsonl"
+        history.write_text('{"withdr')
+        _make_ready_candidate(tmp_path, config)
+        _tick_ready(config, return_value=_passing_report()).assert_not_called()
+        torn, refused = history.read_text().splitlines()
+        assert torn == '{"withdr'
+        assert "line 1 of " in json.loads(refused)["reason"]
+        assert _lock_file(config).exists()
+
+
+def test_failed_append_leaves_no_part_of_a_record(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    daemon_mod._append_history_record(config, {"a": 1})
+    with (
+        patch.object(daemon_mod.os, "fsync", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        daemon_mod._append_history_record(config, {"b": 2})
+    assert _history(config) == [{"a": 1}]
+
+
+def test_short_write_leaves_no_part_of_a_record(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    daemon_mod._append_history_record(config, {"a": 1})
+
+    class AlmostFull(io.FileIO):
+        def write(self, data: Any) -> int:
+            return super().write(data[:3])
+
+    def open_almost_full(path: Path, mode: str, buffering: int) -> io.FileIO:
+        return AlmostFull(path, mode)
+
+    with (
+        patch.object(Path, "open", open_almost_full),
+        pytest.raises(OSError, match="whole record"),
+    ):
+        daemon_mod._append_history_record(config, {"b": 2})
+    assert _history(config) == [{"a": 1}]
