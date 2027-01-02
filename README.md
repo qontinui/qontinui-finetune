@@ -281,7 +281,8 @@ qontinui-finetune/
 
 ### Prerequisites
 
-- Python 3.9+
+- Python 3.12 to 3.14 (not 3.14.1)
+- Poetry 2.4+ (older releases ignore the release-age setting in `poetry.toml`)
 - CUDA 11.8+ (for GPU training)
 - 16GB+ RAM
 - 8GB+ VRAM (for training)
